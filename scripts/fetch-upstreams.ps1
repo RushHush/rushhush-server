@@ -1,7 +1,7 @@
 param(
   [string]$GOOS = "windows",
   [string]$GOARCH = "amd64",
-  [string]$Only = "all",
+  [string]$Only = "easytier",
   [string]$Version = "latest",
   [string]$Mirror = "",
   [switch]$CheckOnly,
@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path "$PSScriptRoot\.."
 $DesktopBinDir = Resolve-Path "$RepoRoot\..\rushhush-desktop\src-tauri\binaries"
-$VendorDir = Join-Path $RepoRoot "vendor\$GOOS-$GOARCH"
+$VendorDir = Join-Path $RepoRoot "upstreams\$GOOS-$GOARCH"
 New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
 
 $env:GOTOOLCHAIN = "local"

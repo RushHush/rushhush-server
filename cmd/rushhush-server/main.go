@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -21,13 +22,16 @@ import (
 	"github.com/rushhush/rushhush-server/internal/auth"
 	"github.com/rushhush/rushhush-server/internal/config"
 	"github.com/rushhush/rushhush-server/internal/id"
+	"github.com/rushhush/rushhush-server/internal/logbuf"
 	"github.com/rushhush/rushhush-server/internal/mesh"
 	"github.com/rushhush/rushhush-server/internal/protocol"
 	"github.com/rushhush/rushhush-server/internal/service"
+	"github.com/rushhush/rushhush-server/internal/sfu"
 	"github.com/rushhush/rushhush-server/internal/store"
 	"github.com/rushhush/rushhush-server/internal/supervisor"
 	"github.com/rushhush/rushhush-server/internal/updater"
 	"github.com/rushhush/rushhush-server/internal/ws"
+	"gopkg.in/yaml.v3"
 )
 
 const version = "0.1.0-dev"
@@ -66,14 +70,21 @@ func main() {
 		if err := runUpdate("config.yaml", os.Args[2:]); err != nil {
 			log.Fatalf("update failed: %v", err)
 		}
+	case "backup":
+		if err := runBackup("config.yaml", os.Args[2:]); err != nil {
+			log.Fatalf("backup failed: %v", err)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s (usage: rushhush-server [serve|doctor|update|admin|service|version])\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command: %s (usage: rushhush-server [serve|doctor|backup|update|admin|service|version])\n", cmd)
 		os.Exit(1)
 	}
 }
 
 func runServe(cfgPath string) error {
-	cfg, _, err := config.LoadOrInit(cfgPath)
+	ring := logbuf.New(1000)
+	log.SetOutput(io.MultiWriter(os.Stderr, ring))
+
+	cfg, sec, err := config.LoadOrInit(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -85,7 +96,7 @@ func runServe(cfgPath string) error {
 
 	ensureBootstrapAdmin(st)
 
-	am := auth.NewManager(cfg.Auth.JWTSecret, cfg.AccessTTL(), cfg.LiveKit.APIKey, cfg.LiveKit.APISecret)
+	am := auth.NewManager(cfg.Auth.JWTSecret, cfg.AccessTTL())
 	host := extractHost(cfg.Server.PublicURL)
 	bootstrap := []string{
 		fmt.Sprintf("udp://%s:%d", host, cfg.EasyTier.ListenPort),
@@ -95,18 +106,6 @@ func runServe(cfgPath string) error {
 	mm := mesh.NewManager(cfg.EasyTier.ServerID, bootstrap)
 
 	var specs []supervisor.ProcessSpec
-	if cfg.LiveKit.Enabled {
-		lkCfgPath, err := config.WriteLiveKitRuntimeConfig(cfg)
-		if err != nil {
-			log.Printf("[livekit] failed to write runtime config: %v", err)
-		} else {
-			specs = append(specs, supervisor.ProcessSpec{
-				Name:   "livekit",
-				Binary: config.ResolveBinary(cfg.LiveKit.BinaryPath, "livekit-server"),
-				Args:   []string{"--config", lkCfgPath},
-			})
-		}
-	}
 	if cfg.EasyTier.Enabled {
 		specs = append(specs, supervisor.ProcessSpec{
 			Name:   "easytier",
@@ -115,6 +114,7 @@ func runServe(cfgPath string) error {
 		})
 	}
 	sup := supervisor.New(specs...)
+	sup.SetLogSink(ring.Add)
 
 	var srv *api.Server
 	hub := ws.NewHub(st, am, func() protocol.ServerInfo {
@@ -123,7 +123,28 @@ func runServe(cfgPath string) error {
 		}
 		return protocol.ServerInfo{Name: cfg.Server.Name, Version: version}
 	})
-	srv = api.New(cfg, version, st, am, mm, hub, sup)
+	var sfuEngine *sfu.SFU
+	if cfg.SFU.Enabled {
+		sfuEngine, err = sfu.New(
+			sfu.Config{
+				UDPPort:     cfg.SFU.UDPPort,
+				PublicIP:    cfg.Server.PublicIP,
+				STUNServers: cfg.SFU.STUNServers,
+			},
+			hub.SendToUser,
+			hub.BroadcastToRoom,
+		)
+		if err != nil {
+			return fmt.Errorf("init embedded sfu: %w", err)
+		}
+		defer sfuEngine.Close()
+		hub.AttachSFU(sfuEngine)
+		log.Printf("[sfu] embedded Pion WebRTC audio SFU ready (udp_mux=:%d)", cfg.SFU.UDPPort)
+	}
+	srv = api.New(cfg, version, st, am, mm, hub, sup, sfuEngine)
+	srv.SetConfigPath(cfgPath)
+	srv.SetLogBuffer(ring)
+	srv.SetStorageSecret(sec.JWTSecret)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.Listen,
@@ -135,6 +156,7 @@ func runServe(cfgPath string) error {
 	defer stop()
 
 	go func() { _ = sup.Run(ctx) }()
+	go srv.StartStorageCleanup(ctx)
 
 	go func() {
 		log.Printf("[server] RushHush %s listening on %s (tls=%s, public=%s, easytier_sid=%s)",
@@ -222,7 +244,7 @@ func runResetAdmin(cfgPath string) error {
 func runUpdate(cfgPath string, args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	checkOnly := fs.Bool("check", false, "only check latest versions without downloading")
-	only := fs.String("only", "all", "component to update: all | livekit | easytier")
+	only := fs.String("only", "all", "component to update: all | easytier")
 	tag := fs.String("version", "latest", "specific release tag (e.g. v2.2.4)")
 	destDir := fs.String("dest", ".", "destination directory for downloaded binaries")
 	targetOS := fs.String("os", runtime.GOOS, "target GOOS")
@@ -268,26 +290,54 @@ func dash(s string) string {
 	return s
 }
 
+func runBackup(cfgPath string, args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	outFlag := fs.String("o", "", "output archive path (.tar.gz)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, _, err := config.LoadOrInit(cfgPath)
+	if err != nil {
+		return err
+	}
+	outPath := *outFlag
+	if outPath == "" && fs.NArg() > 0 {
+		outPath = fs.Arg(0)
+	}
+	if outPath == "" {
+		filename := fmt.Sprintf("rushhush-backup-%s.tar.gz", time.Now().UTC().Format("20060102-150405"))
+		outPath = filepath.Join(cfg.Server.DataDir, "backups", filename)
+	}
+	st, err := store.Open(cfg.DBPath(), cfg)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	cfgFallback, _ := yaml.Marshal(&cfg)
+	if err := st.CreateBackupFile(outPath, cfgPath, cfgFallback); err != nil {
+		return err
+	}
+	fmt.Printf("Backup created: %s\n", outPath)
+	return nil
+}
+
 func runDoctor(cfgPath string) {
 	cfg, _, err := config.LoadOrInit(cfgPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		os.Exit(1)
 	}
-	lkPath := config.ResolveBinary(cfg.LiveKit.BinaryPath, "livekit-server")
 	etPath := config.ResolveBinary(cfg.EasyTier.BinaryPath, "easytier-core")
 	fmt.Printf("RushHush Doctor (%s %s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("  listen:            %s (public=%s)\n", cfg.Server.Listen, cfg.Server.PublicURL)
 	fmt.Printf("  database:          %s\n", cfg.DBPath())
+	fmt.Printf("  sfu engine:        embedded pion/webrtc v4 (enabled=%v, udp_mux=%d)\n", cfg.SFU.Enabled, cfg.SFU.UDPPort)
 	fmt.Printf("  easytier serverId: %s (whitelist_mode=%s)\n", cfg.EasyTier.ServerID, cfg.EasyTier.RelayNetworkWhitelistMode)
-	fmt.Printf("  livekit binary:    %s (%s)\n", lkPath, existsLabel(lkPath))
 	fmt.Printf("  easytier binary:   %s (%s)\n", etPath, existsLabel(etPath))
 	fmt.Printf("  tls mode:          %s (domain=%s)\n", cfg.TLS.Mode, cfg.TLS.Domain)
 	fmt.Printf("  port probes:\n")
 	fmt.Printf("    TCP %-6d (http):     %s\n", extractPort(cfg.Server.Listen, 8080), tcpPortCheck(extractPort(cfg.Server.Listen, 8080)))
-	fmt.Printf("    TCP %-6d (lk rtc):   %s\n", cfg.LiveKit.RTCTCPPort, tcpPortCheck(cfg.LiveKit.RTCTCPPort))
-	fmt.Printf("    UDP %-6d (lk mux):   %s\n", cfg.LiveKit.RTCUDPMuxPort, udpPortCheck(cfg.LiveKit.RTCUDPMuxPort))
-	fmt.Printf("    UDP %-6d (turn):     %s\n", cfg.LiveKit.TurnUDPPort, udpPortCheck(cfg.LiveKit.TurnUDPPort))
+	fmt.Printf("    UDP %-6d (sfu mux):  %s\n", cfg.SFU.UDPPort, udpPortCheck(cfg.SFU.UDPPort))
 	fmt.Printf("    TCP %-6d (easytier): %s\n", cfg.EasyTier.ListenPort, tcpPortCheck(cfg.EasyTier.ListenPort))
 	fmt.Printf("    UDP %-6d (easytier): %s\n", cfg.EasyTier.ListenPort, udpPortCheck(cfg.EasyTier.ListenPort))
 }

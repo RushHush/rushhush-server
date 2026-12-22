@@ -88,19 +88,40 @@ type Channel struct {
 	Position      int           `json:"position"`
 	TransportMode TransportMode `json:"transportMode"`
 	P2PMaxPeers   int           `json:"p2pMaxPeers"`
-	AudioProfile  string        `json:"audioProfile"` // voice | music
+	AudioProfile  string        `json:"audioProfile"` // low | voice | high | music
 	IsTemporary   bool          `json:"isTemporary"`
 	HasPassword   bool          `json:"hasPassword"`
 }
 
+type Attachment struct {
+	ID          string    `json:"id"`
+	ChannelID   string    `json:"channelId"`
+	UploaderID  string    `json:"uploaderId"`
+	Filename    string    `json:"filename"`
+	ContentType string    `json:"contentType"`
+	Size        int64     `json:"size"`
+	IsImage     bool      `json:"isImage"`
+	URL         string    `json:"url"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
 type Message struct {
-	ID                string     `json:"id"`
-	ChannelID         string     `json:"channelId"`
-	AuthorID          string     `json:"authorId"`
-	AuthorDisplayName string     `json:"authorDisplayName"`
-	Content           string     `json:"content"`
-	CreatedAt         time.Time  `json:"createdAt"`
-	EditedAt          *time.Time `json:"editedAt"`
+	ID                string       `json:"id"`
+	ChannelID         string       `json:"channelId"`
+	AuthorID          string       `json:"authorId"`
+	AuthorDisplayName string       `json:"authorDisplayName"`
+	Content           string       `json:"content"`
+	Pinned            bool         `json:"pinned"`
+	Attachments       []Attachment `json:"attachments"`
+	CreatedAt         time.Time    `json:"createdAt"`
+	EditedAt          *time.Time   `json:"editedAt"`
+}
+
+type LogLine struct {
+	TS      time.Time `json:"ts"`
+	Source  string    `json:"source"`
+	Level   string    `json:"level"`
+	Message string    `json:"message"`
 }
 
 type Invite struct {
@@ -122,11 +143,16 @@ type AuditLog struct {
 	CreatedAt  time.Time      `json:"createdAt"`
 }
 
+type ICEServer struct {
+	URLs []string `json:"urls"`
+}
+
 type RtcCredentials struct {
-	URL       string    `json:"url"`
-	Token     string    `json:"token"`
-	RoomName  string    `json:"roomName"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	URL        string      `json:"url"`
+	Token      string      `json:"token,omitempty"`
+	RoomName   string      `json:"roomName"`
+	ICEServers []ICEServer `json:"iceServers,omitempty"`
+	ExpiresAt  time.Time   `json:"expiresAt"`
 }
 
 type MeshTicket struct {
@@ -163,10 +189,70 @@ type VoiceMemberState struct {
 	Muted           bool            `json:"muted"`
 	Deafened        bool            `json:"deafened"`
 	ServerMuted     bool            `json:"serverMuted"`
-	ActiveTransport ActiveTransport `json:"activeTransport"`
-	RTTMs           int             `json:"rttMs,omitempty"`
-	VirtualIPv4     string          `json:"virtualIpv4,omitempty"`
-	AudioPort       int             `json:"audioPort,omitempty"`
+	ActiveTransport  ActiveTransport `json:"activeTransport"`
+	RTTMs            int             `json:"rttMs,omitempty"`
+	AudioTier        string          `json:"audioTier,omitempty"`
+	AudioBitrateKbps int             `json:"audioBitrateKbps,omitempty"`
+	VirtualIPv4      string          `json:"virtualIpv4,omitempty"`
+	AudioPort        int             `json:"audioPort,omitempty"`
+}
+
+// NormalizeAudioProfile validates and normalizes a 4-tier Opus profile string.
+// Accepts "low", "voice", "standard" (alias -> "voice"), "high", and "music".
+// Empty string defaults to "voice".
+func NormalizeAudioProfile(raw string) (string, bool) {
+	switch raw {
+	case "", "voice", "standard":
+		return "voice", true
+	case "low":
+		return "low", true
+	case "high":
+		return "high", true
+	case "music":
+		return "music", true
+	default:
+		return "", false
+	}
+}
+
+// AudioProfileRank returns the ascending quality/bitrate rank (0=low .. 3=music).
+func AudioProfileRank(profile string) int {
+	norm, ok := NormalizeAudioProfile(profile)
+	if !ok {
+		return 1
+	}
+	switch norm {
+	case "low":
+		return 0
+	case "voice":
+		return 1
+	case "high":
+		return 2
+	case "music":
+		return 3
+	default:
+		return 1
+	}
+}
+
+// AudioProfileBitrateKbps returns the canonical target Opus bitrate in kbps for a tier.
+func AudioProfileBitrateKbps(profile string) int {
+	norm, ok := NormalizeAudioProfile(profile)
+	if !ok {
+		return 64
+	}
+	switch norm {
+	case "low":
+		return 32
+	case "voice":
+		return 64
+	case "high":
+		return 96
+	case "music":
+		return 128
+	default:
+		return 64
+	}
 }
 
 type ServerSettings struct {

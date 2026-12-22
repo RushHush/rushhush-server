@@ -28,8 +28,8 @@ echo "=== 2. Cross-compiling rushhush-server ($GOOS/$GOARCH) ==="
 cp "$DOCS_ROOT/deploy/config.example.yaml" "$STAGE/config.example.yaml"
 cp "$DOCS_ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/THIRD_PARTY_NOTICES.md"
 
-VENDOR="$REPO_ROOT/vendor/${GOOS}-${GOARCH}"
-for bin in livekit-server easytier-core; do
+VENDOR="$REPO_ROOT/upstreams/${GOOS}-${GOARCH}"
+for bin in easytier-core; do
   if [[ -f "$VENDOR/${bin}${EXT}" ]]; then
     cp "$VENDOR/${bin}${EXT}" "$STAGE/${bin}${EXT}"
     chmod +x "$STAGE/${bin}${EXT}"

@@ -26,7 +26,6 @@ type ComponentSpec struct {
 }
 
 var DefaultComponents = []ComponentSpec{
-	{Name: "livekit", Repo: "livekit/livekit", BinaryName: "livekit-server", License: "Apache-2.0"},
 	{Name: "easytier", Repo: "EasyTier/EasyTier", BinaryName: "easytier-core", License: "LGPL-3.0"},
 }
 

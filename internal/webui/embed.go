@@ -3,9 +3,14 @@ package webui
 import (
 	"embed"
 	"io/fs"
+	"mime"
 	"net/http"
 	"strings"
 )
+
+func init() {
+	_ = mime.AddExtensionType(".wasm", "application/wasm")
+}
 
 //go:embed all:dist
 var embedded embed.FS

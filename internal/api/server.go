@@ -1,54 +1,90 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/rushhush/rushhush-server/internal/auth"
+	"github.com/rushhush/rushhush-server/internal/blobstore"
 	"github.com/rushhush/rushhush-server/internal/config"
+	"github.com/rushhush/rushhush-server/internal/logbuf"
 	"github.com/rushhush/rushhush-server/internal/mesh"
 	"github.com/rushhush/rushhush-server/internal/protocol"
+	"github.com/rushhush/rushhush-server/internal/sfu"
 	"github.com/rushhush/rushhush-server/internal/store"
 	"github.com/rushhush/rushhush-server/internal/supervisor"
 	"github.com/rushhush/rushhush-server/internal/updater"
 	"github.com/rushhush/rushhush-server/internal/webui"
 	"github.com/rushhush/rushhush-server/internal/ws"
+	"gopkg.in/yaml.v3"
 )
 
 const refreshCookieName = "rh_refresh"
 
 type Server struct {
-	cfg     config.Config
-	version string
-	store   *store.Store
-	auth    *auth.Manager
-	mesh    *mesh.Manager
-	hub     *ws.Hub
-	sup     *supervisor.Supervisor
-	limiter *rateLimiter
+	cfg           config.Config
+	cfgPath       string
+	version       string
+	store         *store.Store
+	auth          *auth.Manager
+	mesh          *mesh.Manager
+	hub           *ws.Hub
+	sup           *supervisor.Supervisor
+	sfu           *sfu.SFU
+	logs          *logbuf.Ring
+	limiter       *rateLimiter
+	uploadLimiter *rateLimiter
+	storage       *blobstore.Registry
+	storageSecret string
 }
 
 type ctxKeyUser struct{}
 
-func New(cfg config.Config, version string, st *store.Store, am *auth.Manager, mm *mesh.Manager, hub *ws.Hub, sup *supervisor.Supervisor) *Server {
-	return &Server{
-		cfg:     cfg,
-		version: version,
-		store:   st,
-		auth:    am,
-		mesh:    mm,
-		hub:     hub,
-		sup:     sup,
-		limiter: newRateLimiter(30, time.Minute),
+func New(cfg config.Config, version string, st *store.Store, am *auth.Manager, mm *mesh.Manager, hub *ws.Hub, sup *supervisor.Supervisor, sfuEngine *sfu.SFU) *Server {
+	s := &Server{
+		cfg:           cfg,
+		cfgPath:       "config.yaml",
+		version:       version,
+		store:         st,
+		auth:          am,
+		mesh:          mm,
+		hub:           hub,
+		sup:           sup,
+		sfu:           sfuEngine,
+		logs:          logbuf.New(1000),
+		limiter:       newRateLimiter(30, time.Minute),
+		uploadLimiter: newRateLimiter(20, time.Minute),
+	}
+	s.initStorageRegistry()
+	if hub != nil {
+		hub.SetTransportEvaluator(s.evaluateTransport)
+	}
+	return s
+}
+
+func (s *Server) StorageRegistry() *blobstore.Registry {
+	return s.storage
+}
+
+func (s *Server) SetConfigPath(path string) {
+	if path != "" {
+		s.cfgPath = path
+	}
+}
+
+func (s *Server) SetLogBuffer(ring *logbuf.Ring) {
+	if ring != nil {
+		s.logs = ring
 	}
 }
 
@@ -79,30 +115,39 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/channels/{channelId}/messages", s.requireAuth(s.handleListMessages))
 	mux.HandleFunc("POST /api/v1/channels/{channelId}/messages", s.requireAuth(s.handleSendMessage))
+	mux.HandleFunc("POST /api/v1/channels/{channelId}/messages/{messageId}/pin", s.requireAuth(s.handlePinMessage))
+
+	mux.HandleFunc("POST /api/v1/channels/{channelId}/attachments/presign", s.requireAuth(s.withUploadRateLimit(s.handlePresignAttachment)))
+	mux.HandleFunc("POST /api/v1/channels/{channelId}/attachments/{attachmentId}/complete", s.requireAuth(s.handleCompleteAttachment))
+	mux.HandleFunc("POST /api/v1/channels/{channelId}/attachments", s.requireAuth(s.withUploadRateLimit(s.handleUploadAttachment)))
+	mux.HandleFunc("GET /api/v1/attachments/{attachmentId}", s.handleGetAttachment)
 
 	mux.HandleFunc("POST /api/v1/moderation/kick", s.requireAuth(s.handleKick))
 	mux.HandleFunc("POST /api/v1/moderation/mute", s.requireAuth(s.handleServerMute))
+	mux.HandleFunc("POST /api/v1/moderation/move", s.requireAuth(s.handleMove))
 
 	mux.HandleFunc("GET /api/v1/admin/overview", s.requireAdmin(s.handleAdminOverview))
 	mux.HandleFunc("GET /api/v1/admin/settings", s.requireAdmin(s.handleGetSettings))
 	mux.HandleFunc("PATCH /api/v1/admin/settings", s.requireAdmin(s.handleUpdateSettings))
 	mux.HandleFunc("GET /api/v1/admin/game-lan", s.requireAdmin(s.handleGetGameLan))
 	mux.HandleFunc("PATCH /api/v1/admin/game-lan", s.requireAdmin(s.handleUpdateGameLan))
+	mux.HandleFunc("GET /api/v1/admin/storage", s.requireAdmin(s.handleAdminGetStorage))
+	mux.HandleFunc("PATCH /api/v1/admin/storage", s.requireAdmin(s.handleAdminUpdateStorage))
+	mux.HandleFunc("POST /api/v1/admin/storage/test", s.requireAdmin(s.handleAdminTestStorage))
+	mux.HandleFunc("POST /api/v1/admin/storage/cleanup", s.requireAdmin(s.handleAdminCleanupStorage))
 	mux.HandleFunc("GET /api/v1/admin/users", s.requireAdmin(s.handleAdminUsers))
+	mux.HandleFunc("POST /api/v1/admin/users", s.requireAdmin(s.handleAdminCreateUser))
+	mux.HandleFunc("PATCH /api/v1/admin/users/{userId}", s.requireAdmin(s.handleAdminUpdateUser))
 	mux.HandleFunc("GET /api/v1/admin/invites", s.requireAdmin(s.handleListInvites))
 	mux.HandleFunc("POST /api/v1/admin/invites", s.requireAdmin(s.handleCreateInvite))
 	mux.HandleFunc("GET /api/v1/admin/audit-logs", s.requireAdmin(s.handleAuditLogs))
+	mux.HandleFunc("GET /api/v1/admin/logs", s.requireAdmin(s.handleAdminLogs))
+	mux.HandleFunc("POST /api/v1/admin/processes/{name}/restart", s.requireAdmin(s.handleRestartProcess))
+	mux.HandleFunc("GET /api/v1/admin/backup", s.requireAdmin(s.handleAdminBackup))
 	mux.HandleFunc("GET /api/v1/admin/upstream", s.requireAdmin(s.handleCheckUpstreams))
 	mux.HandleFunc("POST /api/v1/admin/upstream/update", s.requireAdmin(s.handleUpdateUpstreams))
 
 	mux.HandleFunc("GET /ws", s.hub.HandleWS)
-	if s.cfg.LiveKit.Enabled {
-		if target, err := url.Parse("http://" + s.cfg.LiveKit.APIListen); err == nil {
-			proxy := httputil.NewSingleHostReverseProxy(target)
-			mux.Handle("/rtc", proxy)
-			mux.Handle("/rtc/", proxy)
-		}
-	}
 	mux.Handle("/", webui.Handler())
 
 	return securityHeaders(mux)
@@ -128,7 +173,7 @@ func (s *Server) ServerInfo() protocol.ServerInfo {
 		AllowGuest:           allowGuest,
 		DefaultTransportMode: defMode,
 		P2PEnabled:           s.cfg.EasyTier.Enabled,
-		SFUEnabled:           s.cfg.LiveKit.Enabled,
+		SFUEnabled:           s.cfg.SFU.Enabled && s.sfu != nil,
 		GameLanEnabled:       gl.Enabled && s.cfg.EasyTier.Enabled,
 	}
 }
@@ -140,9 +185,13 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Ping(ctx); err != nil {
 		dbState = "down"
 	}
-	lkState := "disabled"
-	if s.cfg.LiveKit.Enabled {
-		lkState = "down"
+	sfuState := "disabled"
+	if s.cfg.SFU.Enabled {
+		if s.sfu != nil {
+			sfuState = "up"
+		} else {
+			sfuState = "down"
+		}
 	}
 	etState := "disabled"
 	if s.cfg.EasyTier.Enabled {
@@ -150,9 +199,6 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.sup != nil {
 		for _, st := range s.sup.Statuses() {
-			if st.Name == "livekit" && st.Running {
-				lkState = "up"
-			}
 			if st.Name == "easytier" && st.Running {
 				etState = "up"
 			}
@@ -169,7 +215,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		Status: status,
 		Components: map[string]string{
 			"database": dbState,
-			"livekit":  lkState,
+			"sfu":      sfuState,
 			"easytier": etState,
 		},
 	})
@@ -385,6 +431,11 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid channel name or kind.")
 		return
 	}
+	normAudio, ok := protocol.NormalizeAudioProfile(req.AudioProfile)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid audioProfile (allowed: low, voice, high, music).")
+		return
+	}
 	pwHash := ""
 	if req.Password != "" {
 		pwHash, _ = auth.HashPassword(req.Password)
@@ -397,7 +448,7 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 			UserLimit:     req.UserLimit,
 			TransportMode: req.TransportMode,
 			P2PMaxPeers:   req.P2PMaxPeers,
-			AudioProfile:  req.AudioProfile,
+			AudioProfile:  normAudio,
 		},
 		PasswordHash: pwHash,
 	})
@@ -423,8 +474,11 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		ParentID      json.RawMessage         `json:"parentId"`
 		Name          *string                 `json:"name"`
 		UserLimit     *int                    `json:"userLimit"`
+		Password      json.RawMessage         `json:"password"`
+		Position      *int                    `json:"position"`
 		TransportMode *protocol.TransportMode `json:"transportMode"`
 		P2PMaxPeers   *int                    `json:"p2pMaxPeers"`
 		AudioProfile  *string                 `json:"audioProfile"`
@@ -432,28 +486,110 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	prevMode := cur.TransportMode
+	prevMaxPeers := cur.P2PMaxPeers
+
+	if len(req.ParentID) > 0 {
+		raw := strings.TrimSpace(string(req.ParentID))
+		if raw == "null" {
+			cur.ParentID = nil
+		} else {
+			var pid string
+			if err := json.Unmarshal(req.ParentID, &pid); err != nil {
+				writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid parentId.")
+				return
+			}
+			pid = strings.TrimSpace(pid)
+			if pid == "" {
+				cur.ParentID = nil
+			} else {
+				cur.ParentID = &pid
+			}
+		}
+	}
 	if req.Name != nil {
-		cur.Name = strings.TrimSpace(*req.Name)
+		trimmed := strings.TrimSpace(*req.Name)
+		n := len([]rune(trimmed))
+		if n < 1 || n > 64 {
+			writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Channel name must be 1-64 characters.")
+			return
+		}
+		cur.Name = trimmed
 	}
 	if req.UserLimit != nil {
+		if *req.UserLimit < 0 {
+			writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "userLimit must be >= 0.")
+			return
+		}
 		cur.UserLimit = *req.UserLimit
 	}
+	if req.Position != nil {
+		cur.Position = *req.Position
+	}
 	if req.TransportMode != nil {
-		cur.TransportMode = *req.TransportMode
+		switch *req.TransportMode {
+		case protocol.TransportAuto, protocol.TransportServer, protocol.TransportP2P:
+			cur.TransportMode = *req.TransportMode
+		default:
+			writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid transportMode.")
+			return
+		}
 	}
 	if req.P2PMaxPeers != nil {
+		if *req.P2PMaxPeers < 2 || *req.P2PMaxPeers > 16 {
+			writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "p2pMaxPeers must be between 2 and 16.")
+			return
+		}
 		cur.P2PMaxPeers = *req.P2PMaxPeers
 	}
 	if req.AudioProfile != nil {
-		cur.AudioProfile = *req.AudioProfile
+		norm, ok := protocol.NormalizeAudioProfile(*req.AudioProfile)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid audioProfile (allowed: low, voice, high, music).")
+			return
+		}
+		cur.AudioProfile = norm
 	}
+	if len(req.Password) > 0 {
+		raw := strings.TrimSpace(string(req.Password))
+		if raw == "null" {
+			cur.PasswordHash = ""
+		} else {
+			var pw string
+			if err := json.Unmarshal(req.Password, &pw); err != nil {
+				writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid password.")
+				return
+			}
+			if pw == "" {
+				cur.PasswordHash = ""
+			} else {
+				pwHash, err := auth.HashPassword(pw)
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+					return
+				}
+				cur.PasswordHash = pwHash
+			}
+		}
+	}
+
 	updated, err := s.store.UpdateChannel(cur)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 		return
 	}
-	s.store.AddAuditLog(u.ID, "channel.updated", "channel", updated.ID, map[string]any{"mode": updated.TransportMode})
+	s.store.AddAuditLog(u.ID, "channel.updated", "channel", updated.ID, map[string]any{
+		"name":         updated.Name,
+		"mode":         updated.TransportMode,
+		"audioProfile": updated.AudioProfile,
+		"hasPassword":  updated.HasPassword,
+	})
 	s.hub.Broadcast("channel.updated", map[string]any{"channel": updated})
+
+	if updated.Kind == "voice" && (updated.TransportMode != prevMode || updated.P2PMaxPeers != prevMaxPeers) && s.hub.RoomCount(updated.ID) > 0 {
+		s.hub.ApplyTransportDecisions(updated.ID, s.evaluateTransport(updated.ID, "", ""))
+	}
+
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -464,9 +600,16 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chID := r.PathValue("channelId")
+	members := s.hub.RoomMembers(chID)
 	if err := s.store.DeleteChannel(chID); err != nil {
 		writeErr(w, http.StatusNotFound, "CHANNEL_NOT_FOUND", "Channel not found.")
 		return
+	}
+	for _, m := range members {
+		s.hub.LeaveVoice(chID, m.UserID, "channel_deleted")
+	}
+	if len(members) > 0 && s.mesh != nil {
+		_, _ = s.mesh.RotateVoice(chID)
 	}
 	s.store.AddAuditLog(u.ID, "channel.deleted", "channel", chID, nil)
 	s.hub.Broadcast("channel.deleted", map[string]any{"channelId": chID})
@@ -481,20 +624,6 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "CHANNEL_NOT_FOUND", "Channel not found.")
 		return
 	}
-	if ch.PasswordHash != "" {
-		var tmp struct {
-			Password string `json:"password"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&tmp)
-		if tmp.Password == "" {
-			writeErr(w, http.StatusForbidden, "CHANNEL_PASSWORD_REQUIRED", "Channel password required.")
-			return
-		}
-		if !auth.VerifyPassword(tmp.Password, ch.PasswordHash) {
-			writeErr(w, http.StatusForbidden, "CHANNEL_PASSWORD_INVALID", "Invalid channel password.")
-			return
-		}
-	}
 	var req struct {
 		Password         string `json:"password"`
 		PrivacyRelayOnly bool   `json:"privacyRelayOnly"`
@@ -504,6 +633,16 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 		} `json:"capabilities"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	if ch.PasswordHash != "" {
+		if req.Password == "" {
+			writeErr(w, http.StatusForbidden, "CHANNEL_PASSWORD_REQUIRED", "Channel password required.")
+			return
+		}
+		if !auth.VerifyPassword(req.Password, ch.PasswordHash) {
+			writeErr(w, http.StatusForbidden, "CHANNEL_PASSWORD_INVALID", "Invalid channel password.")
+			return
+		}
+	}
 	if req.Capabilities.Platform == "" {
 		req.Capabilities.Platform = "web"
 	}
@@ -516,11 +655,7 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lkTok, lkExp, err := s.auth.SignLiveKitToken(u.ID, u.DisplayName, chID, time.Hour)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
-		return
-	}
+	rtcCreds := s.rtcCredentials(chID)
 
 	initial := protocol.ActiveSFU
 	reason := "default_sfu"
@@ -542,13 +677,16 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	chTier, _ := protocol.NormalizeAudioProfile(ch.AudioProfile)
 	member := protocol.VoiceMemberState{
-		UserID:          u.ID,
-		DisplayName:     u.DisplayName,
-		Platform:        req.Capabilities.Platform,
-		SupportsP2P:     req.Capabilities.SupportsP2P,
-		PrivacyRelay:    req.PrivacyRelayOnly,
-		ActiveTransport: initial,
+		UserID:           u.ID,
+		DisplayName:      u.DisplayName,
+		Platform:         req.Capabilities.Platform,
+		SupportsP2P:      req.Capabilities.SupportsP2P,
+		PrivacyRelay:     req.PrivacyRelayOnly,
+		ActiveTransport:  initial,
+		AudioTier:        chTier,
+		AudioBitrateKbps: protocol.AudioProfileBitrateKbps(chTier),
 	}
 	if ticket != nil {
 		member.VirtualIPv4 = ticket.VirtualIPv4
@@ -560,17 +698,11 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 	if ch.TransportMode == protocol.TransportAuto && (initial == protocol.ActiveSFU) {
 		for _, m := range s.hub.RoomMembers(chID) {
 			if m.UserID != u.ID && m.ActiveTransport != protocol.ActiveSFU {
-				peerTok, peerExp, _ := s.auth.SignLiveKitToken(m.UserID, m.DisplayName, chID, time.Hour)
 				s.hub.SendToUser(m.UserID, "transport.switch", map[string]any{
 					"channelId":       chID,
 					"targetTransport": protocol.ActiveSFU,
 					"reason":          "web_or_limit_fallback",
-					"rtc": protocol.RtcCredentials{
-						URL:       s.livekitWSURL(),
-						Token:     peerTok,
-						RoomName:  chID,
-						ExpiresAt: peerExp,
-					},
+					"rtc":             rtcCreds,
 				})
 			}
 		}
@@ -580,13 +712,8 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 		ChannelID:        chID,
 		InitialTransport: initial,
 		Reason:           reason,
-		RTC: protocol.RtcCredentials{
-			URL:       s.livekitWSURL(),
-			Token:     lkTok,
-			RoomName:  chID,
-			ExpiresAt: lkExp,
-		},
-		MeshTicket: ticket,
+		RTC:              rtcCreds,
+		MeshTicket:       ticket,
 	})
 }
 
@@ -631,24 +758,149 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
+	chID := r.PathValue("channelId")
 	var req struct {
-		Content string `json:"content"`
+		Content       string   `json:"content"`
+		AttachmentIDs []string `json:"attachmentIds"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
 	req.Content = strings.TrimSpace(req.Content)
-	if req.Content == "" || len(req.Content) > 4000 {
-		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Message content must be 1-4000 characters.")
+	if len(req.Content) > 4000 {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Message content must be at most 4000 characters.")
 		return
 	}
-	msg, err := s.store.CreateMessage(r.PathValue("channelId"), u.ID, u.DisplayName, req.Content)
+	if req.Content == "" && len(req.AttachmentIDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Message content or attachments are required.")
+		return
+	}
+	msg, err := s.store.CreateMessageWithAttachments(chID, u.ID, u.DisplayName, req.Content, req.AttachmentIDs)
+	if errors.Is(err, store.ErrAttachmentNotReady) {
+		writeErr(w, http.StatusConflict, "ATTACHMENT_NOT_READY", "One or more attachments are still pending upload completion.")
+		return
+	}
+	if errors.Is(err, store.ErrAttachmentAlreadyBound) {
+		writeErr(w, http.StatusConflict, "CONFLICT", "One or more attachments are already attached to another message.")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusBadRequest, "ATTACHMENT_NOT_FOUND", "One or more attachments were not found in this channel.")
+		return
+	}
 	if err != nil {
+		if err.Error() == "empty message" {
+			writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Message content or attachments are required.")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 		return
 	}
 	s.hub.Broadcast("message.created", map[string]any{"message": msg})
 	writeJSON(w, http.StatusCreated, msg)
+}
+
+func (s *Server) handlePinMessage(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	chID := r.PathValue("channelId")
+	msgID := r.PathValue("messageId")
+	cur, err := s.store.GetMessage(chID, msgID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Message not found.")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
+	var req struct {
+		Pinned *bool `json:"pinned"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+	}
+	nextPinned := !cur.Pinned
+	if req.Pinned != nil {
+		nextPinned = *req.Pinned
+	}
+	updated, err := s.store.SetMessagePinned(chID, msgID, nextPinned)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
+	s.store.AddAuditLog(u.ID, "message.pin_toggled", "message", msgID, map[string]any{"channelId": chID, "pinned": nextPinned})
+	s.hub.Broadcast("message.updated", map[string]any{"message": updated})
+	writeJSON(w, http.StatusOK, updated)
+}
+
+type allowedFileSpec struct {
+	contentType string
+	isImage     bool
+}
+
+var allowedExtensions = map[string]allowedFileSpec{
+	".png":  {contentType: "image/png", isImage: true},
+	".jpg":  {contentType: "image/jpeg", isImage: true},
+	".jpeg": {contentType: "image/jpeg", isImage: true},
+	".gif":  {contentType: "image/gif", isImage: true},
+	".webp": {contentType: "image/webp", isImage: true},
+	".txt":  {contentType: "text/plain; charset=utf-8", isImage: false},
+	".pdf":  {contentType: "application/pdf", isImage: false},
+	".zip":  {contentType: "application/zip", isImage: false},
+}
+
+func validateFileContent(ext string, data []byte) bool {
+	if len(data) == 0 {
+		return ext == ".txt"
+	}
+	head := data
+	if len(head) > 512 {
+		head = head[:512]
+	}
+	detected := http.DetectContentType(head)
+	switch ext {
+	case ".png":
+		return detected == "image/png"
+	case ".jpg", ".jpeg":
+		return detected == "image/jpeg"
+	case ".gif":
+		return detected == "image/gif"
+	case ".webp":
+		return detected == "image/webp" || (len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP")
+	case ".pdf":
+		return detected == "application/pdf" || bytes.HasPrefix(data, []byte("%PDF-"))
+	case ".zip":
+		return detected == "application/zip" ||
+			bytes.HasPrefix(data, []byte("PK\x03\x04")) ||
+			bytes.HasPrefix(data, []byte("PK\x05\x06")) ||
+			bytes.HasPrefix(data, []byte("PK\x07\x08"))
+	case ".txt":
+		return strings.HasPrefix(detected, "text/plain")
+	default:
+		return false
+	}
+}
+
+func sanitizeFilename(name string) string {
+	base := filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	var b strings.Builder
+	for _, r := range base {
+		if r >= 32 && r != 127 && r != '"' && r != '/' && r != '\\' {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" || out == "." || out == ".." {
+		return "file"
+	}
+	if len(out) > 128 {
+		ext := filepath.Ext(out)
+		if len(ext) > 16 {
+			ext = ""
+		}
+		out = out[:128-len(ext)] + ext
+	}
+	return out
 }
 
 func (s *Server) handleKick(w http.ResponseWriter, r *http.Request) {
@@ -670,6 +922,9 @@ func (s *Server) handleKick(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.SendToUser(req.UserID, "moderation.kicked", map[string]any{"channelId": req.ChannelID, "reason": req.Reason})
+	if s.sfu != nil {
+		s.sfu.RemovePeer(req.ChannelID, req.UserID)
+	}
 	rev, err := s.mesh.RotateVoice(req.ChannelID)
 	if err == nil {
 		for _, m := range s.hub.RoomMembers(req.ChannelID) {
@@ -705,12 +960,205 @@ func (s *Server) handleServerMute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.AddAuditLog(actor.ID, "moderation.mute", "user", req.UserID, map[string]any{"channelId": req.ChannelID, "serverMuted": req.ServerMuted})
-	s.hub.Broadcast("voice.state_updated", map[string]any{
-		"channelId":   req.ChannelID,
-		"userId":      req.UserID,
-		"serverMuted": req.ServerMuted,
+	if s.sfu != nil {
+		s.sfu.SetServerMuted(req.ChannelID, req.UserID, req.ServerMuted)
+	}
+	if st, ok := s.hub.SetServerMuted(req.ChannelID, req.UserID, req.ServerMuted); ok {
+		s.hub.Broadcast("voice.state_updated", st)
+	} else {
+		s.hub.Broadcast("voice.state_updated", map[string]any{
+			"channelId":   req.ChannelID,
+			"userId":      req.UserID,
+			"serverMuted": req.ServerMuted,
+		})
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
+	actor := currentUser(r)
+	if !auth.IsModerator(actor.Role) {
+		writeErr(w, http.StatusForbidden, "FORBIDDEN", "Moderator role required.")
+		return
+	}
+	var req struct {
+		ChannelID       string `json:"channelId"`
+		TargetChannelID string `json:"targetChannelId"`
+		UserID          string `json:"userId"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.UserID == "" || req.TargetChannelID == "" {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "userId and targetChannelId are required.")
+		return
+	}
+	targetCh, err := s.store.GetChannel(req.TargetChannelID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "CHANNEL_NOT_FOUND", "Target channel not found.")
+		return
+	}
+	if targetCh.Kind != "voice" {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Target channel must be a voice channel.")
+		return
+	}
+
+	fromChID := req.ChannelID
+	if fromChID == "" {
+		found, ok := s.hub.FindUserVoiceChannel(req.UserID)
+		if !ok {
+			writeErr(w, http.StatusNotFound, "TARGET_NOT_IN_CHANNEL", "User is not currently in a voice channel.")
+			return
+		}
+		fromChID = found
+	}
+	member, ok := s.hub.GetVoiceMember(fromChID, req.UserID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "TARGET_NOT_IN_CHANNEL", "User is not in that channel.")
+		return
+	}
+	if fromChID == req.TargetChannelID {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if targetCh.UserLimit > 0 && s.hub.RoomCount(req.TargetChannelID) >= targetCh.UserLimit {
+		writeErr(w, http.StatusConflict, "CHANNEL_FULL", "Target voice channel is full.")
+		return
+	}
+
+	rtcCreds := s.rtcCredentials(req.TargetChannelID)
+	initial := protocol.ActiveSFU
+	var ticket *protocol.MeshTicket
+	if member.SupportsP2P && s.cfg.EasyTier.Enabled && targetCh.TransportMode != protocol.TransportServer {
+		if t, tErr := s.mesh.IssueVoiceTicket(req.TargetChannelID, member.UserID, member.PrivacyRelay); tErr == nil {
+			ticket = &t
+			if member.PrivacyRelay {
+				initial = protocol.ActiveP2PRelayed
+			} else if s.hub.RoomCount(req.TargetChannelID)+1 <= targetCh.P2PMaxPeers && !roomHasWeb(s.hub.RoomMembers(req.TargetChannelID)) {
+				initial = protocol.ActiveP2PDirect
+			} else {
+				initial = protocol.ActiveSFU
+			}
+		}
+	}
+
+	targetTier, _ := protocol.NormalizeAudioProfile(targetCh.AudioProfile)
+	if _, moved := s.hub.MoveVoice(fromChID, req.TargetChannelID, req.UserID, func(st protocol.VoiceMemberState) protocol.VoiceMemberState {
+		st.ActiveTransport = initial
+		if st.AudioTier == "" || protocol.AudioProfileRank(st.AudioTier) > protocol.AudioProfileRank(targetTier) {
+			st.AudioTier = targetTier
+			st.AudioBitrateKbps = protocol.AudioProfileBitrateKbps(targetTier)
+		}
+		if ticket != nil {
+			st.VirtualIPv4 = ticket.VirtualIPv4
+			st.AudioPort = ticket.AudioPort
+		} else {
+			st.VirtualIPv4 = ""
+			st.AudioPort = 0
+		}
+		return st
+	}); !moved {
+		writeErr(w, http.StatusNotFound, "TARGET_NOT_IN_CHANNEL", "User is not in that channel.")
+		return
+	}
+
+	movedPayload := map[string]any{
+		"fromChannelId":    fromChID,
+		"toChannelId":      req.TargetChannelID,
+		"channelId":        req.TargetChannelID,
+		"userId":           req.UserID,
+		"initialTransport": initial,
+		"rtc":              rtcCreds,
+	}
+	if ticket != nil {
+		movedPayload["meshTicket"] = ticket
+	}
+	s.hub.SendToUser(req.UserID, "moderation.moved", movedPayload)
+
+	// If moving into an auto channel forces SFU fallback, notify existing P2P peers.
+	if targetCh.TransportMode == protocol.TransportAuto && initial == protocol.ActiveSFU {
+		for _, m := range s.hub.RoomMembers(req.TargetChannelID) {
+			if m.UserID != req.UserID && m.ActiveTransport != protocol.ActiveSFU {
+				s.hub.SendToUser(m.UserID, "transport.switch", map[string]any{
+					"channelId":       req.TargetChannelID,
+					"targetTransport": protocol.ActiveSFU,
+					"reason":          "web_or_limit_fallback",
+					"rtc":             rtcCreds,
+				})
+			}
+		}
+	}
+
+	s.store.AddAuditLog(actor.ID, "moderation.move", "user", req.UserID, map[string]any{
+		"fromChannelId": fromChID,
+		"toChannelId":   req.TargetChannelID,
 	})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) evaluateTransport(channelID, requesterID, preferredMode string) []ws.TransportDecision {
+	ch, err := s.store.GetChannel(channelID)
+	if err != nil {
+		return nil
+	}
+	members := s.hub.RoomMembers(channelID)
+	if len(members) == 0 {
+		return nil
+	}
+	rtcCreds := s.rtcCredentials(channelID)
+	mode := strings.ToLower(strings.TrimSpace(preferredMode))
+
+	forceSFU := ch.TransportMode == protocol.TransportServer ||
+		!s.cfg.EasyTier.Enabled ||
+		roomHasWeb(members) ||
+		(ch.P2PMaxPeers > 0 && len(members) > ch.P2PMaxPeers) ||
+		mode == "server" || mode == "sfu"
+
+	decisions := make([]ws.TransportDecision, 0, len(members))
+	for _, m := range members {
+		isReq := m.UserID == requesterID
+		var target protocol.ActiveTransport
+		var reason string
+		var ticket *protocol.MeshTicket
+		var rtcPtr *protocol.RtcCredentials
+
+		if forceSFU || !m.SupportsP2P {
+			target = protocol.ActiveSFU
+			if mode == "server" || mode == "sfu" {
+				reason = "user_requested_sfu"
+			} else if ch.TransportMode == protocol.TransportServer {
+				reason = "channel_server_mode"
+			} else if roomHasWeb(members) || !m.SupportsP2P {
+				reason = "web_or_limit_fallback"
+			} else {
+				reason = "p2p_limit_fallback"
+			}
+			rtcCopy := rtcCreds
+			rtcPtr = &rtcCopy
+		} else if m.PrivacyRelay || (isReq && mode == "p2p_relayed") {
+			target = protocol.ActiveP2PRelayed
+			reason = "privacy_relay_only"
+			if t, tErr := s.mesh.IssueVoiceTicket(channelID, m.UserID, true); tErr == nil {
+				ticket = &t
+			}
+		} else {
+			target = protocol.ActiveP2PDirect
+			reason = "easytier_p2p"
+			if t, tErr := s.mesh.IssueVoiceTicket(channelID, m.UserID, false); tErr == nil {
+				ticket = &t
+			}
+		}
+
+		decisions = append(decisions, ws.TransportDecision{
+			UserID:          m.UserID,
+			TargetTransport: target,
+			Reason:          reason,
+			RTC:             rtcPtr,
+			MeshTicket:      ticket,
+			ForceSend:       isReq,
+		})
+	}
+	return decisions
 }
 
 func (s *Server) handleAdminOverview(w http.ResponseWriter, _ *http.Request) {
@@ -781,6 +1229,188 @@ func (s *Server) handleAdminUsers(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func isValidRole(r protocol.Role) bool {
+	switch r {
+	case protocol.RoleOwner, protocol.RoleAdmin, protocol.RoleModerator, protocol.RoleMember, protocol.RoleGuest:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
+	actor := currentUser(r)
+	var req struct {
+		Username    string        `json:"username"`
+		DisplayName string        `json:"displayName"`
+		Password    string        `json:"password"`
+		Role        protocol.Role `json:"role"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	req.DisplayName = strings.TrimSpace(req.DisplayName)
+	if req.Role == "" {
+		req.Role = protocol.RoleMember
+	}
+	if len(req.Username) < 2 || len(req.Username) > 32 || req.DisplayName == "" || len(req.DisplayName) > 48 || len(req.Password) < 8 {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid username (2-32), displayName (1-48), or password (min 8 chars).")
+		return
+	}
+	if !isValidRole(req.Role) || req.Role == protocol.RoleGuest {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid role.")
+		return
+	}
+	if req.Role == protocol.RoleOwner && actor.Role != protocol.RoleOwner {
+		writeErr(w, http.StatusForbidden, "FORBIDDEN", "Only an owner can create another owner account.")
+		return
+	}
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
+	u, err := s.store.CreateUser(req.Username, req.DisplayName, hash, req.Role, false)
+	if errors.Is(err, store.ErrConflict) {
+		writeErr(w, http.StatusConflict, "USERNAME_TAKEN", "Username already exists.")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
+	s.store.AddAuditLog(actor.ID, "user.created", "user", u.ID, map[string]any{"username": u.Username, "role": u.Role})
+	writeJSON(w, http.StatusCreated, u)
+}
+
+func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
+	actor := currentUser(r)
+	userID := r.PathValue("userId")
+	cur, err := s.store.GetUserByID(userID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "USER_NOT_FOUND", "User not found.")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
+	var req struct {
+		Role        *protocol.Role `json:"role"`
+		DisplayName *string        `json:"displayName"`
+		Banned      *bool          `json:"banned"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.DisplayName != nil {
+		trimmed := strings.TrimSpace(*req.DisplayName)
+		if trimmed == "" || len([]rune(trimmed)) > 48 {
+			writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "displayName must be 1-48 chars.")
+			return
+		}
+		req.DisplayName = &trimmed
+	}
+	if req.Role != nil {
+		if !isValidRole(*req.Role) {
+			writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid role.")
+			return
+		}
+		if (*req.Role == protocol.RoleOwner || cur.Role == protocol.RoleOwner) && actor.Role != protocol.RoleOwner {
+			writeErr(w, http.StatusForbidden, "FORBIDDEN", "Only an owner can modify owner roles.")
+			return
+		}
+	}
+	// Protect the last owner from demotion or banning.
+	if cur.Role == protocol.RoleOwner {
+		demoting := req.Role != nil && *req.Role != protocol.RoleOwner
+		banning := req.Banned != nil && *req.Banned
+		if demoting || banning {
+			ownerCount, countErr := s.store.CountUsersByRole(protocol.RoleOwner)
+			if countErr != nil {
+				writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", countErr.Error())
+				return
+			}
+			if ownerCount <= 1 {
+				writeErr(w, http.StatusConflict, "LAST_OWNER", "Cannot demote or ban the last owner account.")
+				return
+			}
+		}
+	}
+	updated, err := s.store.UpdateUser(userID, req.Role, req.DisplayName, req.Banned)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
+	status := "online"
+	if req.Banned != nil && *req.Banned {
+		status = "offline"
+		_ = s.store.RevokeAllUserSessions(userID)
+		if chID, inVoice := s.hub.FindUserVoiceChannel(userID); inVoice {
+			if s.hub.LeaveVoice(chID, userID, "banned") {
+				s.hub.SendToUser(userID, "moderation.kicked", map[string]any{
+					"channelId": chID,
+					"reason":    "banned",
+				})
+				if s.mesh != nil {
+					_, _ = s.mesh.RotateVoice(chID)
+				}
+			}
+		}
+	}
+	if req.DisplayName != nil {
+		s.hub.UpdateVoiceMemberDisplayName(userID, updated.DisplayName)
+	}
+	s.hub.Broadcast("presence.updated", map[string]any{
+		"userId": userID,
+		"status": status,
+		"user":   updated,
+	})
+	s.store.AddAuditLog(actor.ID, "user.updated", "user", userID, map[string]any{
+		"role":        updated.Role,
+		"displayName": updated.DisplayName,
+		"banned":      updated.Banned,
+	})
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleAdminLogs(w http.ResponseWriter, r *http.Request) {
+	source := r.URL.Query().Get("source")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	lines := s.logs.List(source, limit)
+	writeJSON(w, http.StatusOK, map[string]any{"lines": lines})
+}
+
+func (s *Server) handleRestartProcess(w http.ResponseWriter, r *http.Request) {
+	actor := currentUser(r)
+	name := r.PathValue("name")
+	if s.sup == nil || !s.sup.Restart(name) {
+		writeErr(w, http.StatusNotFound, "PROCESS_NOT_FOUND", fmt.Sprintf("Managed process %q not found.", name))
+		return
+	}
+	s.store.AddAuditLog(actor.ID, "process.restarted", "process", name, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "restarting", "name": name})
+}
+
+func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
+	actor := currentUser(r)
+	var buf bytes.Buffer
+	cfgFallback, _ := yaml.Marshal(&s.cfg)
+	if err := s.store.BackupToWriter(&buf, s.cfgPath, cfgFallback); err != nil {
+		writeErr(w, http.StatusInternalServerError, "BACKUP_FAILED", err.Error())
+		return
+	}
+	filename := fmt.Sprintf("rushhush-backup-%s.tar.gz", time.Now().UTC().Format("20060102-150405"))
+	s.store.AddAuditLog(actor.ID, "backup.created", "system", filename, map[string]any{"size": buf.Len()})
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) handleListInvites(w http.ResponseWriter, _ *http.Request) {
@@ -945,8 +1575,19 @@ func (s *Server) withRateLimit(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) livekitWSURL() string {
-	return "/rtc"
+func (s *Server) rtcCredentials(channelID string) protocol.RtcCredentials {
+	var ice []protocol.ICEServer
+	if s.sfu != nil {
+		for _, srv := range s.sfu.ClientICEServers() {
+			ice = append(ice, protocol.ICEServer{URLs: srv.URLs})
+		}
+	}
+	return protocol.RtcCredentials{
+		URL:        "builtin://pion",
+		RoomName:   channelID,
+		ICEServers: ice,
+		ExpiresAt:  time.Now().Add(24 * time.Hour),
+	}
 }
 
 func currentUser(r *http.Request) protocol.User {
@@ -987,6 +1628,24 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+
+		origin := r.Header.Get("Origin")
+		if origin == "http://tauri.localhost" ||
+			origin == "https://tauri.localhost" ||
+			origin == "tauri://localhost" ||
+			origin == "http://127.0.0.1:5173" ||
+			origin == "http://localhost:5173" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+
 		next.ServeHTTP(w, r)
 	})
 }

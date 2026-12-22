@@ -39,12 +39,12 @@ Write-Host "=== 3. Copying config template, notices, and optional sidecars ==="
 Copy-Item (Join-Path $DocsRoot "deploy\config.example.yaml") (Join-Path $StageDir "config.example.yaml")
 Copy-Item (Join-Path $DocsRoot "THIRD_PARTY_NOTICES.md") (Join-Path $StageDir "THIRD_PARTY_NOTICES.md")
 
-$VendorDir = Join-Path $RepoRoot "vendor\$GOOS-$GOARCH"
+$VendorDir = Join-Path $RepoRoot "upstreams\$GOOS-$GOARCH"
 if ($FetchUpstreams) {
   Write-Host "=== 2.5. Fetching latest upstream binaries ($GOOS/$GOARCH) ==="
   & (Join-Path $PSScriptRoot "fetch-upstreams.ps1") -GOOS $GOOS -GOARCH $GOARCH -Mirror $Mirror
 }
-foreach ($binName in @("livekit-server", "easytier-core")) {
+foreach ($binName in @("easytier-core")) {
   $src = Join-Path $VendorDir "$binName$ExeExt"
   if (Test-Path $src) {
     Copy-Item $src (Join-Path $StageDir "$binName$ExeExt")

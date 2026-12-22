@@ -1,13 +1,20 @@
 package store
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/rushhush/rushhush-server/internal/blobstore"
 	"github.com/rushhush/rushhush-server/internal/config"
 	"github.com/rushhush/rushhush-server/internal/id"
 	"github.com/rushhush/rushhush-server/internal/protocol"
@@ -15,8 +22,10 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
+	ErrNotFound               = errors.New("not found")
+	ErrConflict               = errors.New("conflict")
+	ErrAttachmentNotReady     = errors.New("attachment not ready")
+	ErrAttachmentAlreadyBound = errors.New("attachment already bound")
 )
 
 type Store struct {
@@ -138,8 +147,22 @@ CREATE TABLE IF NOT EXISTS messages (
 	author_id TEXT NOT NULL,
 	author_display_name TEXT NOT NULL,
 	content TEXT NOT NULL,
+	pinned INTEGER NOT NULL DEFAULT 0,
+	attachments_json TEXT NOT NULL DEFAULT '[]',
 	created_at TEXT NOT NULL,
 	edited_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS attachments (
+	id TEXT PRIMARY KEY,
+	channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+	uploader_id TEXT NOT NULL,
+	filename TEXT NOT NULL,
+	storage_name TEXT NOT NULL,
+	content_type TEXT NOT NULL,
+	size INTEGER NOT NULL,
+	is_image INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS audit_logs (
@@ -154,6 +177,34 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
+	}
+	// Forward-compatible column migrations for existing databases.
+	if err := s.ensureColumn("messages", "pinned", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("messages", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("server_settings", "storage_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("attachments", "storage_backend", "TEXT NOT NULL DEFAULT 'local'"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("attachments", "status", "TEXT NOT NULL DEFAULT 'ready'"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("attachments", "message_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("attachments", "sha256", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_attachments_status_created ON attachments(status, created_at);
+		CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id);
+	`); err != nil {
+		return fmt.Errorf("create attachment indexes: %w", err)
 	}
 
 	var count int
@@ -274,6 +325,25 @@ func (s *Store) UpdateGameLanSettings(gl protocol.GameLanSettings) error {
 	return err
 }
 
+func (s *Store) GetStorageSettingsJSON() (string, error) {
+	var raw string
+	if err := s.db.QueryRow(`SELECT storage_json FROM server_settings WHERE id = 1`).Scan(&raw); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return "{}", nil
+	}
+	return raw, nil
+}
+
+func (s *Store) UpdateStorageSettingsJSON(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		raw = "{}"
+	}
+	_, err := s.db.Exec(`UPDATE server_settings SET storage_json = ? WHERE id = 1`, raw)
+	return err
+}
+
 func (s *Store) CountUsersByRole(role protocol.Role) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role = ?`, role).Scan(&n)
@@ -340,6 +410,25 @@ func (s *Store) UpdateUserPassword(userID, passwordHash string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) UpdateUser(userID string, role *protocol.Role, displayName *string, banned *bool) (protocol.User, error) {
+	cur, err := s.GetUserByID(userID)
+	if err != nil {
+		return protocol.User{}, err
+	}
+	if role != nil {
+		cur.Role = *role
+	}
+	if displayName != nil {
+		cur.DisplayName = *displayName
+	}
+	if banned != nil {
+		cur.Banned = *banned
+	}
+	_, err = s.db.Exec(`UPDATE users SET role = ?, display_name = ?, banned = ? WHERE id = ?`,
+		cur.Role, cur.DisplayName, boolInt(cur.Banned), userID)
+	return cur.User, err
 }
 
 func (s *Store) scanUser(row *sql.Row) (UserRecord, error) {
@@ -565,26 +654,327 @@ func (s *Store) DeleteChannel(channelID string) error {
 	return nil
 }
 
-func (s *Store) CreateMessage(channelID, authorID, authorName, content string) (protocol.Message, error) {
+type AttachmentRecord struct {
+	protocol.Attachment
+	StorageName    string
+	StorageBackend string
+	Status         string
+	MessageID      string
+	SHA256         string
+}
+
+func (s *Store) CreateAttachment(att AttachmentRecord) (protocol.Attachment, error) {
+	if att.ID == "" {
+		att.ID = id.New("att")
+	}
+	if att.CreatedAt.IsZero() {
+		att.CreatedAt = time.Now().UTC()
+	}
+	if att.StorageBackend == "" {
+		att.StorageBackend = blobstore.DriverLocal
+	}
+	if att.Status == "" {
+		att.Status = "ready"
+	}
+	att.URL = "/api/v1/attachments/" + att.ID
+	_, err := s.db.Exec(`INSERT INTO attachments (id, channel_id, uploader_id, filename, storage_name, storage_backend, status, message_id, sha256, content_type, size, is_image, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		att.ID, att.ChannelID, att.UploaderID, att.Filename, att.StorageName, att.StorageBackend, att.Status, att.MessageID, att.SHA256, att.ContentType, att.Size, boolInt(att.IsImage), att.CreatedAt.Format(time.RFC3339Nano))
+	return att.Attachment, err
+}
+
+func (s *Store) CompleteAttachment(attachmentID, contentType string, size int64, isImage bool) (protocol.Attachment, error) {
+	res, err := s.db.Exec(`UPDATE attachments SET status = 'ready', content_type = ?, size = ?, is_image = ? WHERE id = ? AND status = 'pending'`,
+		contentType, size, boolInt(isImage), attachmentID)
+	if err != nil {
+		return protocol.Attachment{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return protocol.Attachment{}, ErrNotFound
+	}
+	rec, err := s.GetAttachment(attachmentID)
+	if err != nil {
+		return protocol.Attachment{}, err
+	}
+	return rec.Attachment, nil
+}
+
+func (s *Store) DeleteAttachment(attachmentID string) error {
+	_, err := s.db.Exec(`DELETE FROM attachments WHERE id = ?`, attachmentID)
+	return err
+}
+
+func (s *Store) GetAttachment(attachmentID string) (AttachmentRecord, error) {
+	var rec AttachmentRecord
+	var isImg int
+	var created string
+	err := s.db.QueryRow(`SELECT id, channel_id, uploader_id, filename, storage_name, storage_backend, status, message_id, sha256, content_type, size, is_image, created_at FROM attachments WHERE id = ?`, attachmentID).
+		Scan(&rec.ID, &rec.ChannelID, &rec.UploaderID, &rec.Filename, &rec.StorageName, &rec.StorageBackend, &rec.Status, &rec.MessageID, &rec.SHA256, &rec.ContentType, &rec.Size, &isImg, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return rec, ErrNotFound
+	}
+	if err != nil {
+		return rec, err
+	}
+	if rec.StorageBackend == "" {
+		rec.StorageBackend = blobstore.DriverLocal
+	}
+	if rec.Status == "" {
+		rec.Status = "ready"
+	}
+	rec.IsImage = isImg != 0
+	rec.URL = "/api/v1/attachments/" + rec.ID
+	rec.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	return rec, nil
+}
+
+func (s *Store) GetAttachmentsByIDs(channelID string, ids []string) ([]protocol.Attachment, error) {
+	if len(ids) == 0 {
+		return []protocol.Attachment{}, nil
+	}
+	out := make([]protocol.Attachment, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, aid := range ids {
+		aid = strings.TrimSpace(aid)
+		if aid == "" || seen[aid] {
+			continue
+		}
+		seen[aid] = true
+		rec, err := s.GetAttachment(aid)
+		if err != nil {
+			return nil, err
+		}
+		if rec.ChannelID != channelID {
+			return nil, ErrNotFound
+		}
+		out = append(out, rec.Attachment)
+	}
+	return out, nil
+}
+
+func (s *Store) BindAttachmentsToMessage(channelID, uploaderID, messageID string, ids []string) ([]protocol.Attachment, error) {
+	if len(ids) == 0 {
+		return []protocol.Attachment{}, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	out, err := bindAttachmentsTx(tx, channelID, uploaderID, messageID, ids)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func bindAttachmentsTx(tx *sql.Tx, channelID, uploaderID, messageID string, ids []string) ([]protocol.Attachment, error) {
+	out := make([]protocol.Attachment, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, aid := range ids {
+		aid = strings.TrimSpace(aid)
+		if aid == "" || seen[aid] {
+			continue
+		}
+		seen[aid] = true
+		var rec AttachmentRecord
+		var isImg int
+		var created string
+		err := tx.QueryRow(`SELECT id, channel_id, uploader_id, filename, storage_name, storage_backend, status, message_id, sha256, content_type, size, is_image, created_at FROM attachments WHERE id = ?`, aid).
+			Scan(&rec.ID, &rec.ChannelID, &rec.UploaderID, &rec.Filename, &rec.StorageName, &rec.StorageBackend, &rec.Status, &rec.MessageID, &rec.SHA256, &rec.ContentType, &rec.Size, &isImg, &created)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if rec.ChannelID != channelID {
+			return nil, ErrNotFound
+		}
+		if uploaderID != "" && rec.UploaderID != uploaderID {
+			return nil, ErrNotFound
+		}
+		if rec.Status != "ready" {
+			return nil, ErrAttachmentNotReady
+		}
+		if rec.MessageID != "" {
+			return nil, ErrAttachmentAlreadyBound
+		}
+		rec.IsImage = isImg != 0
+		rec.URL = "/api/v1/attachments/" + rec.ID
+		rec.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		if messageID != "" {
+			if _, err := tx.Exec(`UPDATE attachments SET message_id = ? WHERE id = ?`, messageID, rec.ID); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, rec.Attachment)
+	}
+	return out, nil
+}
+
+func (s *Store) CreateMessageWithAttachments(channelID, authorID, authorName, content string, attachmentIDs []string) (protocol.Message, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return protocol.Message{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	msgID := id.New("msg")
+	attachments, err := bindAttachmentsTx(tx, channelID, authorID, msgID, attachmentIDs)
+	if err != nil {
+		return protocol.Message{}, err
+	}
+	if content == "" && len(attachments) == 0 {
+		return protocol.Message{}, errors.New("empty message")
+	}
+	attJSON, _ := json.Marshal(attachments)
+	m := protocol.Message{
+		ID:                msgID,
+		ChannelID:         channelID,
+		AuthorID:          authorID,
+		AuthorDisplayName: authorName,
+		Content:           content,
+		Pinned:            false,
+		Attachments:       attachments,
+		CreatedAt:         time.Now().UTC(),
+	}
+	if _, err := tx.Exec(`INSERT INTO messages (id, channel_id, author_id, author_display_name, content, pinned, attachments_json, created_at)
+		VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+		m.ID, m.ChannelID, m.AuthorID, m.AuthorDisplayName, m.Content, string(attJSON), m.CreatedAt.Format(time.RFC3339Nano)); err != nil {
+		return protocol.Message{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return protocol.Message{}, err
+	}
+	return m, nil
+}
+
+func (s *Store) ListOrphanAttachments(cutoff time.Time, limit int) ([]AttachmentRecord, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	rows, err := s.db.Query(`SELECT id, channel_id, uploader_id, filename, storage_name, storage_backend, status, message_id, sha256, content_type, size, is_image, created_at
+		FROM attachments
+		WHERE status = 'pending' OR (status = 'ready' AND message_id = '')
+		ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AttachmentRecord, 0)
+	for rows.Next() {
+		var rec AttachmentRecord
+		var isImg int
+		var created string
+		if err := rows.Scan(&rec.ID, &rec.ChannelID, &rec.UploaderID, &rec.Filename, &rec.StorageName, &rec.StorageBackend, &rec.Status, &rec.MessageID, &rec.SHA256, &rec.ContentType, &rec.Size, &isImg, &created); err != nil {
+			return nil, err
+		}
+		rec.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		if !rec.CreatedAt.Before(cutoff) {
+			continue
+		}
+		if rec.StorageBackend == "" {
+			rec.StorageBackend = blobstore.DriverLocal
+		}
+		rec.IsImage = isImg != 0
+		rec.URL = "/api/v1/attachments/" + rec.ID
+		out = append(out, rec)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) StorageStats() (map[string]blobstore.BackendStats, error) {
+	stats := map[string]blobstore.BackendStats{
+		blobstore.DriverLocal:     {},
+		blobstore.DriverAliyunOSS: {},
+		blobstore.DriverS3:        {},
+	}
+	rows, err := s.db.Query(`SELECT storage_backend, COUNT(*), COALESCE(SUM(size), 0) FROM attachments GROUP BY storage_backend`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var backend string
+		var bs blobstore.BackendStats
+		if err := rows.Scan(&backend, &bs.Count, &bs.Bytes); err != nil {
+			return nil, err
+		}
+		if backend == "" {
+			backend = blobstore.DriverLocal
+		}
+		stats[backend] = bs
+	}
+	return stats, rows.Err()
+}
+
+func (s *Store) CreateMessage(channelID, authorID, authorName, content string, attachments ...protocol.Attachment) (protocol.Message, error) {
+	if attachments == nil {
+		attachments = []protocol.Attachment{}
+	}
+	attJSON, _ := json.Marshal(attachments)
 	m := protocol.Message{
 		ID:                id.New("msg"),
 		ChannelID:         channelID,
 		AuthorID:          authorID,
 		AuthorDisplayName: authorName,
 		Content:           content,
+		Pinned:            false,
+		Attachments:       attachments,
 		CreatedAt:         time.Now().UTC(),
 	}
-	_, err := s.db.Exec(`INSERT INTO messages (id, channel_id, author_id, author_display_name, content, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		m.ID, m.ChannelID, m.AuthorID, m.AuthorDisplayName, m.Content, m.CreatedAt.Format(time.RFC3339Nano))
+	_, err := s.db.Exec(`INSERT INTO messages (id, channel_id, author_id, author_display_name, content, pinned, attachments_json, created_at)
+		VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+		m.ID, m.ChannelID, m.AuthorID, m.AuthorDisplayName, m.Content, string(attJSON), m.CreatedAt.Format(time.RFC3339Nano))
 	return m, err
+}
+
+func (s *Store) GetMessage(channelID, messageID string) (protocol.Message, error) {
+	var m protocol.Message
+	var pinned int
+	var attJSON, created string
+	var edited sql.NullString
+	err := s.db.QueryRow(`SELECT id, channel_id, author_id, author_display_name, content, pinned, attachments_json, created_at, edited_at FROM messages WHERE channel_id = ? AND id = ?`, channelID, messageID).
+		Scan(&m.ID, &m.ChannelID, &m.AuthorID, &m.AuthorDisplayName, &m.Content, &pinned, &attJSON, &created, &edited)
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, ErrNotFound
+	}
+	if err != nil {
+		return m, err
+	}
+	m.Pinned = pinned != 0
+	m.Attachments = decodeAttachments(attJSON)
+	m.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	if edited.Valid {
+		t, _ := time.Parse(time.RFC3339Nano, edited.String)
+		m.EditedAt = &t
+	}
+	return m, nil
+}
+
+func (s *Store) SetMessagePinned(channelID, messageID string, pinned bool) (protocol.Message, error) {
+	res, err := s.db.Exec(`UPDATE messages SET pinned = ? WHERE channel_id = ? AND id = ?`, boolInt(pinned), channelID, messageID)
+	if err != nil {
+		return protocol.Message{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return protocol.Message{}, ErrNotFound
+	}
+	return s.GetMessage(channelID, messageID)
 }
 
 func (s *Store) ListMessages(channelID string, limit int) ([]protocol.Message, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT id, channel_id, author_id, author_display_name, content, created_at, edited_at FROM messages WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?`, channelID, limit)
+	rows, err := s.db.Query(`SELECT id, channel_id, author_id, author_display_name, content, pinned, attachments_json, created_at, edited_at FROM messages WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?`, channelID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -592,11 +982,14 @@ func (s *Store) ListMessages(channelID string, limit int) ([]protocol.Message, e
 	rev := make([]protocol.Message, 0)
 	for rows.Next() {
 		var m protocol.Message
-		var created string
+		var pinned int
+		var attJSON, created string
 		var edited sql.NullString
-		if err := rows.Scan(&m.ID, &m.ChannelID, &m.AuthorID, &m.AuthorDisplayName, &m.Content, &created, &edited); err != nil {
+		if err := rows.Scan(&m.ID, &m.ChannelID, &m.AuthorID, &m.AuthorDisplayName, &m.Content, &pinned, &attJSON, &created, &edited); err != nil {
 			return nil, err
 		}
+		m.Pinned = pinned != 0
+		m.Attachments = decodeAttachments(attJSON)
 		m.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 		if edited.Valid {
 			t, _ := time.Parse(time.RFC3339Nano, edited.String)
@@ -608,6 +1001,137 @@ func (s *Store) ListMessages(channelID string, limit int) ([]protocol.Message, e
 		rev[i], rev[j] = rev[j], rev[i]
 	}
 	return rev, rows.Err()
+}
+
+func decodeAttachments(raw string) []protocol.Attachment {
+	var out []protocol.Attachment
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	if out == nil {
+		out = []protocol.Attachment{}
+	}
+	return out
+}
+
+func (s *Store) ensureColumn(table, column, colDef string) error {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, colDef))
+	return err
+}
+
+// BackupToWriter writes a consistent tar.gz backup containing a SQLite VACUUM INTO snapshot
+// and config.yaml (using configBytes fallback if configPath does not exist).
+func (s *Store) BackupToWriter(w io.Writer, configPath string, configFallback []byte) error {
+	tmpDir, err := os.MkdirTemp("", "rushhush-backup-*")
+	if err != nil {
+		return fmt.Errorf("create temp backup dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	snapPath := filepath.Join(tmpDir, "rushhush.db")
+	escaped := strings.ReplaceAll(snapPath, `'`, `''`)
+	if _, err := s.db.Exec(fmt.Sprintf(`VACUUM INTO '%s'`, escaped)); err != nil {
+		return fmt.Errorf("sqlite vacuum into snapshot: %w", err)
+	}
+
+	gw := gzip.NewWriter(w)
+	defer gw.Close()
+	tw := tar.NewWriter(gw)
+	defer tw.Close()
+
+	if err := addFileToTar(tw, snapPath, "rushhush.db"); err != nil {
+		return err
+	}
+
+	if configPath != "" {
+		if data, err := os.ReadFile(configPath); err == nil {
+			return addBytesToTar(tw, data, "config.yaml")
+		}
+	}
+	if len(configFallback) > 0 {
+		return addBytesToTar(tw, configFallback, "config.yaml")
+	}
+	return nil
+}
+
+// CreateBackupFile writes a backup tar.gz archive to outPath (creating parent directories if needed).
+func (s *Store) CreateBackupFile(outPath, configPath string, configFallback []byte) error {
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
+		return err
+	}
+	tmpPath := outPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := s.BackupToWriter(f, configPath, configFallback); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, outPath)
+}
+
+func addFileToTar(tw *tar.Writer, path, name string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hdr := &tar.Header{
+		Name:    name,
+		Mode:    0o600,
+		Size:    info.Size(),
+		ModTime: time.Now().UTC(),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	_, err = io.Copy(tw, f)
+	return err
+}
+
+func addBytesToTar(tw *tar.Writer, data []byte, name string) error {
+	hdr := &tar.Header{
+		Name:    name,
+		Mode:    0o600,
+		Size:    int64(len(data)),
+		ModTime: time.Now().UTC(),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	_, err := tw.Write(data)
+	return err
 }
 
 func (s *Store) AddAuditLog(actorID, action, targetType, targetID string, meta map[string]any) {

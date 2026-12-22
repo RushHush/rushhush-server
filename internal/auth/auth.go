@@ -91,18 +91,14 @@ func HashRefreshToken(token string) string {
 }
 
 type Manager struct {
-	jwtSecret        []byte
-	accessTTL        time.Duration
-	livekitAPIKey    string
-	livekitAPISecret []byte
+	jwtSecret []byte
+	accessTTL time.Duration
 }
 
-func NewManager(jwtSecret string, accessTTL time.Duration, lkKey, lkSecret string) *Manager {
+func NewManager(jwtSecret string, accessTTL time.Duration) *Manager {
 	return &Manager{
-		jwtSecret:        []byte(jwtSecret),
-		accessTTL:        accessTTL,
-		livekitAPIKey:    lkKey,
-		livekitAPISecret: []byte(lkSecret),
+		jwtSecret: []byte(jwtSecret),
+		accessTTL: accessTTL,
 	}
 }
 
@@ -147,29 +143,6 @@ func (m *Manager) ParseAccessToken(raw string) (*AccessClaims, error) {
 		return nil, ErrInvalidToken
 	}
 	return claims, nil
-}
-
-// SignLiveKitToken issues a LiveKit-compatible room join JWT using the instance API key/secret.
-func (m *Manager) SignLiveKitToken(userID, displayName, roomName string, ttl time.Duration) (string, time.Time, error) {
-	now := time.Now()
-	exp := now.Add(ttl)
-	canPublish := true
-	canSubscribe := true
-	claims := jwt.MapClaims{
-		"iss":  m.livekitAPIKey,
-		"sub":  userID,
-		"name": displayName,
-		"nbf":  now.Add(-10 * time.Second).Unix(),
-		"exp":  exp.Unix(),
-		"video": map[string]any{
-			"roomJoin":     true,
-			"room":         roomName,
-			"canPublish":   canPublish,
-			"canSubscribe": canSubscribe,
-		},
-	}
-	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(m.livekitAPISecret)
-	return signed, exp, err
 }
 
 func IsAdmin(role protocol.Role) bool {

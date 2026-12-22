@@ -21,10 +21,54 @@ type Config struct {
 	Database DatabaseConfig `json:"database" yaml:"database"`
 	Auth     AuthConfig     `json:"auth" yaml:"auth"`
 	Voice    VoiceConfig    `json:"voice" yaml:"voice"`
-	LiveKit  LiveKitConfig  `json:"livekit" yaml:"livekit"`
+	SFU      SFUConfig      `json:"sfu" yaml:"sfu"`
 	EasyTier EasyTierConfig `json:"easytier" yaml:"easytier"`
 	GameLAN  GameLANConfig  `json:"game_lan" yaml:"game_lan"`
+	Storage  StorageConfig  `json:"storage" yaml:"storage"`
 	Logging  LoggingConfig  `json:"logging" yaml:"logging"`
+}
+
+type StorageConfig struct {
+	Driver                string             `json:"driver" yaml:"driver"`
+	DirectUpload          bool               `json:"direct_upload" yaml:"direct_upload"`
+	MaxUploadMB           int                `json:"max_upload_mb" yaml:"max_upload_mb"`
+	AllowedExtensions     []string           `json:"allowed_extensions" yaml:"allowed_extensions"`
+	PresignUploadTTLSec   int                `json:"presign_upload_ttl_sec" yaml:"presign_upload_ttl_sec"`
+	PresignDownloadTTLSec int                `json:"presign_download_ttl_sec" yaml:"presign_download_ttl_sec"`
+	RequireAuthDownload   bool               `json:"require_auth_download" yaml:"require_auth_download"`
+	OrphanCleanupHours    int                `json:"orphan_cleanup_hours" yaml:"orphan_cleanup_hours"`
+	Locked                bool               `json:"locked" yaml:"-"`
+	Local                 LocalStorageConfig `json:"local" yaml:"local"`
+	AliyunOSS             AliyunOSSConfig    `json:"aliyun_oss" yaml:"aliyun_oss"`
+	S3                    S3StorageConfig    `json:"s3" yaml:"s3"`
+}
+
+type LocalStorageConfig struct {
+	Dir string `json:"dir" yaml:"dir"`
+}
+
+type AliyunOSSConfig struct {
+	Region            string `json:"region" yaml:"region"`
+	Endpoint          string `json:"endpoint" yaml:"endpoint"`
+	Bucket            string `json:"bucket" yaml:"bucket"`
+	AccessKeyID       string `json:"access_key_id" yaml:"access_key_id"`
+	AccessKeySecret   string `json:"access_key_secret" yaml:"access_key_secret"`
+	UploadMode        string `json:"upload_mode" yaml:"upload_mode"`
+	KeyPrefix         string `json:"key_prefix" yaml:"key_prefix"`
+	PublicBaseURL     string `json:"public_base_url" yaml:"public_base_url"`
+	ImageProcessStyle string `json:"image_process_style" yaml:"image_process_style"`
+}
+
+type S3StorageConfig struct {
+	Endpoint          string `json:"endpoint" yaml:"endpoint"`
+	Region            string `json:"region" yaml:"region"`
+	Bucket            string `json:"bucket" yaml:"bucket"`
+	AccessKeyID       string `json:"access_key_id" yaml:"access_key_id"`
+	SecretAccessKey   string `json:"secret_access_key" yaml:"secret_access_key"`
+	ForcePathStyle    bool   `json:"force_path_style" yaml:"force_path_style"`
+	KeyPrefix         string `json:"key_prefix" yaml:"key_prefix"`
+	PublicBaseURL     string `json:"public_base_url" yaml:"public_base_url"`
+	ImageProcessStyle string `json:"image_process_style" yaml:"image_process_style"`
 }
 
 type ServerConfig struct {
@@ -61,16 +105,10 @@ type VoiceConfig struct {
 	DefaultP2PMaxPeers   int    `json:"default_p2p_max_peers" yaml:"default_p2p_max_peers"`
 }
 
-type LiveKitConfig struct {
-	Enabled       bool   `json:"enabled" yaml:"enabled"`
-	BinaryPath    string `json:"binary_path" yaml:"binary_path"`
-	APIListen     string `json:"api_listen" yaml:"api_listen"`
-	RTCTCPPort    int    `json:"rtc_tcp_port" yaml:"rtc_tcp_port"`
-	RTCUDPMuxPort int    `json:"rtc_udp_mux_port" yaml:"rtc_udp_mux_port"`
-	TurnUDPPort   int    `json:"turn_udp_port" yaml:"turn_udp_port"`
-	TurnTLSPort   int    `json:"turn_tls_port" yaml:"turn_tls_port"`
-	APIKey        string `json:"api_key" yaml:"api_key"`
-	APISecret     string `json:"api_secret" yaml:"api_secret"`
+type SFUConfig struct {
+	Enabled     bool     `json:"enabled" yaml:"enabled"`
+	UDPPort     int      `json:"udp_port" yaml:"udp_port"`
+	STUNServers []string `json:"stun_servers" yaml:"stun_servers"`
 }
 
 type EasyTierConfig struct {
@@ -107,8 +145,6 @@ type LoggingConfig struct {
 // Secrets stores auto-generated instance secrets persisted under data_dir/secrets.json.
 type Secrets struct {
 	JWTSecret        string `json:"jwt_secret"`
-	LiveKitAPIKey    string `json:"livekit_api_key"`
-	LiveKitAPISecret string `json:"livekit_api_secret"`
 	EasyTierServerID string `json:"easytier_server_id"`
 }
 
@@ -134,13 +170,10 @@ func Default() Config {
 			DefaultTransportMode: "auto",
 			DefaultP2PMaxPeers:   6,
 		},
-		LiveKit: LiveKitConfig{
-			Enabled:       true,
-			APIListen:     "127.0.0.1:7880",
-			RTCTCPPort:    7881,
-			RTCUDPMuxPort: 7882,
-			TurnUDPPort:   3478,
-			TurnTLSPort:   5349,
+		SFU: SFUConfig{
+			Enabled:     true,
+			UDPPort:     7882,
+			STUNServers: []string{"stun:stun.l.google.com:19302"},
 		},
 		EasyTier: EasyTierConfig{
 			Enabled:                   true,
@@ -163,6 +196,29 @@ func Default() Config {
 			KCPProxy:         true,
 			LatencyFirst:     true,
 			SubnetProxies:    []string{},
+		},
+		Storage: StorageConfig{
+			Driver:                "local",
+			DirectUpload:          true,
+			MaxUploadMB:           25,
+			AllowedExtensions:     []string{"png", "jpg", "jpeg", "gif", "webp", "txt", "pdf", "zip"},
+			PresignUploadTTLSec:   300,
+			PresignDownloadTTLSec: 300,
+			RequireAuthDownload:   true,
+			OrphanCleanupHours:    24,
+			Local: LocalStorageConfig{
+				Dir: "data/uploads",
+			},
+			AliyunOSS: AliyunOSSConfig{
+				Region:            "oss-cn-hangzhou",
+				UploadMode:        "put",
+				KeyPrefix:         "rushhush/",
+				ImageProcessStyle: "x-oss-process=image/resize,w_480,m_lfit",
+			},
+			S3: S3StorageConfig{
+				Region:    "auto",
+				KeyPrefix: "rushhush/",
+			},
 		},
 		Logging: LoggingConfig{
 			Level:  "info",
@@ -221,14 +277,6 @@ func LoadOrInit(path string) (Config, Secrets, error) {
 		sec.JWTSecret = id.RandomToken(48)
 		dirty = true
 	}
-	if sec.LiveKitAPIKey == "" {
-		sec.LiveKitAPIKey = "rh_" + id.RandomToken(16)
-		dirty = true
-	}
-	if sec.LiveKitAPISecret == "" {
-		sec.LiveKitAPISecret = id.RandomToken(48)
-		dirty = true
-	}
 	if sec.EasyTierServerID == "" {
 		sec.EasyTierServerID = id.ServerID()
 		dirty = true
@@ -246,19 +294,74 @@ func LoadOrInit(path string) (Config, Secrets, error) {
 	if cfg.Auth.JWTSecret == "" {
 		cfg.Auth.JWTSecret = sec.JWTSecret
 	}
-	if cfg.LiveKit.APIKey == "" {
-		cfg.LiveKit.APIKey = sec.LiveKitAPIKey
-	}
-	if cfg.LiveKit.APISecret == "" {
-		cfg.LiveKit.APISecret = sec.LiveKitAPISecret
-	}
 	if cfg.EasyTier.ServerID == "" {
 		cfg.EasyTier.ServerID = sec.EasyTierServerID
 	}
 	if cfg.Voice.DefaultP2PMaxPeers < 2 {
 		cfg.Voice.DefaultP2PMaxPeers = 6
 	}
+	applyStorageEnvOverrides(&cfg.Storage)
 	return cfg, sec, nil
+}
+
+func applyStorageEnvOverrides(s *StorageConfig) {
+	if v, ok := lookupEnvBool("RUSHHUSH_STORAGE_LOCKED"); ok {
+		s.Locked = v
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_DRIVER"); ok && strings.TrimSpace(v) != "" {
+		s.Driver = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v, ok := lookupEnvBool("RUSHHUSH_STORAGE_DIRECT_UPLOAD"); ok {
+		s.DirectUpload = v
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_ALIYUN_OSS_REGION"); ok && strings.TrimSpace(v) != "" {
+		s.AliyunOSS.Region = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_ALIYUN_OSS_ENDPOINT"); ok && strings.TrimSpace(v) != "" {
+		s.AliyunOSS.Endpoint = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_ALIYUN_OSS_BUCKET"); ok && strings.TrimSpace(v) != "" {
+		s.AliyunOSS.Bucket = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_ALIYUN_OSS_ACCESS_KEY_ID"); ok && strings.TrimSpace(v) != "" {
+		s.AliyunOSS.AccessKeyID = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_ALIYUN_OSS_ACCESS_KEY_SECRET"); ok && strings.TrimSpace(v) != "" {
+		s.AliyunOSS.AccessKeySecret = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_S3_ENDPOINT"); ok && strings.TrimSpace(v) != "" {
+		s.S3.Endpoint = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_S3_REGION"); ok && strings.TrimSpace(v) != "" {
+		s.S3.Region = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_S3_BUCKET"); ok && strings.TrimSpace(v) != "" {
+		s.S3.Bucket = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_S3_ACCESS_KEY_ID"); ok && strings.TrimSpace(v) != "" {
+		s.S3.AccessKeyID = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("RUSHHUSH_STORAGE_S3_SECRET_ACCESS_KEY"); ok && strings.TrimSpace(v) != "" {
+		s.S3.SecretAccessKey = strings.TrimSpace(v)
+	}
+	if v, ok := lookupEnvBool("RUSHHUSH_STORAGE_S3_FORCE_PATH_STYLE"); ok {
+		s.S3.ForcePathStyle = v
+	}
+}
+
+func lookupEnvBool(key string) (bool, bool) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 // ResolveBinary checks configured path, cwd, and executable directory.
@@ -282,40 +385,6 @@ func ResolveBinary(configured, name string) string {
 		}
 	}
 	return filepath.Join(".", name)
-}
-
-// WriteLiveKitRuntimeConfig renders data/runtime/livekit.yaml for the managed LiveKit child process.
-func WriteLiveKitRuntimeConfig(cfg Config) (string, error) {
-	path := filepath.Join(cfg.Server.DataDir, "runtime", "livekit.yaml")
-	port := "7880"
-	if parts := strings.Split(cfg.LiveKit.APIListen, ":"); len(parts) == 2 {
-		port = parts[1]
-	}
-	useExtIP := "false"
-	nodeIPLine := ""
-	if cfg.Server.PublicIP != "" {
-		useExtIP = "true"
-		nodeIPLine = fmt.Sprintf("  node_ip: %s\n", cfg.Server.PublicIP)
-	}
-	content := fmt.Sprintf(`port: %s
-bind_addresses:
-  - 127.0.0.1
-rtc:
-  tcp_port: %d
-  udp_port: %d
-  use_external_ip: %s
-%skeys:
-  %s: %s
-turn:
-  enabled: true
-  udp_port: %d
-logging:
-  level: info
-`, port, cfg.LiveKit.RTCTCPPort, cfg.LiveKit.RTCUDPMuxPort, useExtIP, nodeIPLine, cfg.LiveKit.APIKey, cfg.LiveKit.APISecret, cfg.LiveKit.TurnUDPPort)
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		return "", err
-	}
-	return path, nil
 }
 
 // EasyTierServerArgs builds room-isolated, no-TUN CLI arguments for the bundled easytier-core node.

@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/pion/webrtc/v4"
 	"github.com/rushhush/rushhush-server/internal/auth"
 	"github.com/rushhush/rushhush-server/internal/id"
 	"github.com/rushhush/rushhush-server/internal/protocol"
+	"github.com/rushhush/rushhush-server/internal/sfu"
 	"github.com/rushhush/rushhush-server/internal/store"
 )
 
@@ -25,15 +27,38 @@ type client struct {
 	send        chan []byte
 }
 
+type TransportDecision struct {
+	UserID          string
+	TargetTransport protocol.ActiveTransport
+	Reason          string
+	RTC             *protocol.RtcCredentials
+	MeshTicket      *protocol.MeshTicket
+	ForceSend       bool
+}
+
+type TransportEvaluator func(channelID, requesterID, preferredMode string) []TransportDecision
+
 type Hub struct {
-	store       *store.Store
-	auth        *auth.Manager
-	serverInfo  func() protocol.ServerInfo
-	mu          sync.RWMutex
-	clients     map[*client]struct{}
-	userClients map[string]map[*client]struct{}
-	voiceRooms  map[string]map[string]protocol.VoiceMemberState
-	seq         atomic.Uint64
+	store              *store.Store
+	auth               *auth.Manager
+	sfu                *sfu.SFU
+	serverInfo         func() protocol.ServerInfo
+	transportEvaluator TransportEvaluator
+	mu                 sync.RWMutex
+	clients            map[*client]struct{}
+	userClients        map[string]map[*client]struct{}
+	voiceRooms         map[string]map[string]protocol.VoiceMemberState
+	seq                atomic.Uint64
+}
+
+func (h *Hub) AttachSFU(engine *sfu.SFU) {
+	h.sfu = engine
+}
+
+func (h *Hub) SetTransportEvaluator(fn TransportEvaluator) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.transportEvaluator = fn
 }
 
 func NewHub(st *store.Store, am *auth.Manager, infoFn func() protocol.ServerInfo) *Hub {
@@ -161,6 +186,9 @@ func (h *Hub) unregister(c *client) {
 			"status": "offline",
 		})
 		for _, chID := range leftChannels {
+			if h.sfu != nil {
+				h.sfu.RemovePeer(chID, c.user.ID)
+			}
 			h.Broadcast("voice.member_left", map[string]any{
 				"channelId": chID,
 				"userId":    c.user.ID,
@@ -210,9 +238,11 @@ func (h *Hub) handleMessage(c *client, raw []byte) {
 		})
 	case "voice.update_state":
 		var p struct {
-			ChannelID string `json:"channelId"`
-			Muted     bool   `json:"muted"`
-			Deafened  bool   `json:"deafened"`
+			ChannelID        string  `json:"channelId"`
+			Muted            *bool   `json:"muted"`
+			Deafened         *bool   `json:"deafened"`
+			AudioTier        *string `json:"audioTier"`
+			AudioBitrateKbps *int    `json:"audioBitrateKbps"`
 		}
 		if err := json.Unmarshal(env.Payload, &p); err != nil || p.ChannelID == "" {
 			return
@@ -220,11 +250,27 @@ func (h *Hub) handleMessage(c *client, raw []byte) {
 		h.mu.Lock()
 		room := h.voiceRooms[p.ChannelID]
 		if st, ok := room[c.user.ID]; ok {
-			st.Muted = p.Muted
-			st.Deafened = p.Deafened
+			if p.Muted != nil {
+				st.Muted = *p.Muted
+			}
+			if p.Deafened != nil {
+				st.Deafened = *p.Deafened
+			}
+			if p.AudioTier != nil {
+				if norm, valid := protocol.NormalizeAudioProfile(*p.AudioTier); valid {
+					st.AudioTier = norm
+					if p.AudioBitrateKbps != nil && *p.AudioBitrateKbps >= 16 && *p.AudioBitrateKbps <= 256 {
+						st.AudioBitrateKbps = *p.AudioBitrateKbps
+					} else {
+						st.AudioBitrateKbps = protocol.AudioProfileBitrateKbps(norm)
+					}
+				}
+			} else if p.AudioBitrateKbps != nil && *p.AudioBitrateKbps >= 16 && *p.AudioBitrateKbps <= 256 {
+				st.AudioBitrateKbps = *p.AudioBitrateKbps
+			}
 			room[c.user.ID] = st
 			h.mu.Unlock()
-			h.Broadcast("voice.state_updated", st)
+			h.Broadcast("voice.state_updated", sanitizeVoiceMember(st))
 			return
 		}
 		h.mu.Unlock()
@@ -244,10 +290,90 @@ func (h *Hub) handleMessage(c *client, raw []byte) {
 			st.RTTMs = p.RTTMs
 			room[c.user.ID] = st
 			h.mu.Unlock()
-			h.Broadcast("voice.state_updated", st)
+			h.Broadcast("voice.state_updated", sanitizeVoiceMember(st))
 			return
 		}
 		h.mu.Unlock()
+	case "voice.request_transport":
+		var p struct {
+			ChannelID        string `json:"channelId"`
+			PreferredMode    string `json:"preferredMode"`
+			PrivacyRelayOnly *bool  `json:"privacyRelayOnly"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.ChannelID == "" {
+			return
+		}
+		h.mu.Lock()
+		room := h.voiceRooms[p.ChannelID]
+		st, ok := room[c.user.ID]
+		if !ok {
+			h.mu.Unlock()
+			return
+		}
+		privacyChanged := false
+		if p.PrivacyRelayOnly != nil && st.PrivacyRelay != *p.PrivacyRelayOnly {
+			st.PrivacyRelay = *p.PrivacyRelayOnly
+			room[c.user.ID] = st
+			privacyChanged = true
+		}
+		eval := h.transportEvaluator
+		h.mu.Unlock()
+
+		if privacyChanged {
+			h.Broadcast("voice.state_updated", sanitizeVoiceMember(st))
+		}
+		if eval == nil {
+			return
+		}
+		h.ApplyTransportDecisions(p.ChannelID, eval(p.ChannelID, c.user.ID, p.PreferredMode))
+	case "sfu.offer":
+		var p struct {
+			ChannelID string `json:"channelId"`
+			SDP       string `json:"sdp"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.ChannelID == "" || p.SDP == "" || h.sfu == nil {
+			return
+		}
+		h.mu.RLock()
+		_, inRoom := h.voiceRooms[p.ChannelID][c.user.ID]
+		h.mu.RUnlock()
+		if !inRoom {
+			return
+		}
+		if err := h.sfu.HandleOffer(p.ChannelID, c.user.ID, p.SDP); err != nil {
+			log.Printf("[ws] sfu.offer failed user=%s ch=%s: %v", c.user.ID, p.ChannelID, err)
+			h.sendToClient(c, "sfu.error", map[string]any{"channelId": p.ChannelID, "message": err.Error()})
+		}
+	case "sfu.answer":
+		var p struct {
+			ChannelID string `json:"channelId"`
+			SDP       string `json:"sdp"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.ChannelID == "" || p.SDP == "" || h.sfu == nil {
+			return
+		}
+		if err := h.sfu.HandleAnswer(p.ChannelID, c.user.ID, p.SDP); err != nil {
+			log.Printf("[ws] sfu.answer failed user=%s ch=%s: %v", c.user.ID, p.ChannelID, err)
+		}
+	case "sfu.candidate":
+		var p struct {
+			ChannelID string                  `json:"channelId"`
+			Candidate webrtc.ICECandidateInit `json:"candidate"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.ChannelID == "" || h.sfu == nil {
+			return
+		}
+		if err := h.sfu.HandleCandidate(p.ChannelID, c.user.ID, p.Candidate); err != nil {
+			log.Printf("[ws] sfu.candidate failed user=%s ch=%s: %v", c.user.ID, p.ChannelID, err)
+		}
+	case "sfu.leave":
+		var p struct {
+			ChannelID string `json:"channelId"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.ChannelID == "" || h.sfu == nil {
+			return
+		}
+		h.sfu.RemovePeer(p.ChannelID, c.user.ID)
 	}
 }
 
@@ -300,21 +426,118 @@ func (h *Hub) JoinVoice(channelID string, st protocol.VoiceMemberState) {
 	h.mu.Unlock()
 
 	for _, ch := range prev {
+		if h.sfu != nil {
+			h.sfu.RemovePeer(ch, st.UserID)
+		}
 		h.Broadcast("voice.member_left", map[string]any{
 			"channelId": ch,
 			"userId":    st.UserID,
 			"reason":    "switched",
 		})
 	}
-	publicSt := st
-	if st.PrivacyRelay {
-		publicSt.VirtualIPv4 = ""
-		publicSt.AudioPort = 0
-	}
+	publicSt := sanitizeVoiceMember(st)
 	h.Broadcast("voice.member_joined", map[string]any{
 		"channelId": channelID,
 		"member":    publicSt,
 	})
+}
+
+func (h *Hub) FindUserVoiceChannel(userID string) (string, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for chID, room := range h.voiceRooms {
+		if _, ok := room[userID]; ok {
+			return chID, true
+		}
+	}
+	return "", false
+}
+
+func (h *Hub) GetVoiceMember(channelID, userID string) (protocol.VoiceMemberState, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	room := h.voiceRooms[channelID]
+	st, ok := room[userID]
+	return st, ok
+}
+
+func (h *Hub) MoveVoice(fromChannelID, toChannelID, userID string, update func(protocol.VoiceMemberState) protocol.VoiceMemberState) (protocol.VoiceMemberState, bool) {
+	h.mu.Lock()
+	srcRoom := h.voiceRooms[fromChannelID]
+	st, ok := srcRoom[userID]
+	if !ok {
+		h.mu.Unlock()
+		return protocol.VoiceMemberState{}, false
+	}
+	delete(srcRoom, userID)
+	if update != nil {
+		st = update(st)
+	}
+	if h.voiceRooms[toChannelID] == nil {
+		h.voiceRooms[toChannelID] = make(map[string]protocol.VoiceMemberState)
+	}
+	h.voiceRooms[toChannelID][userID] = st
+	h.mu.Unlock()
+
+	if h.sfu != nil {
+		h.sfu.RemovePeer(fromChannelID, userID)
+	}
+	h.Broadcast("voice.member_left", map[string]any{
+		"channelId": fromChannelID,
+		"userId":    userID,
+		"reason":    "moved",
+	})
+	h.Broadcast("voice.member_joined", map[string]any{
+		"channelId": toChannelID,
+		"member":    sanitizeVoiceMember(st),
+	})
+	return st, true
+}
+
+func sanitizeVoiceMember(st protocol.VoiceMemberState) protocol.VoiceMemberState {
+	if st.PrivacyRelay {
+		st.VirtualIPv4 = ""
+		st.AudioPort = 0
+	}
+	return st
+}
+
+func (h *Hub) ApplyTransportDecisions(channelID string, decisions []TransportDecision) {
+	for _, d := range decisions {
+		h.mu.Lock()
+		r := h.voiceRooms[channelID]
+		ms, exists := r[d.UserID]
+		changed := false
+		if exists {
+			if ms.ActiveTransport != d.TargetTransport {
+				ms.ActiveTransport = d.TargetTransport
+				changed = true
+			}
+			if d.MeshTicket != nil {
+				ms.VirtualIPv4 = d.MeshTicket.VirtualIPv4
+				ms.AudioPort = d.MeshTicket.AudioPort
+			}
+			r[d.UserID] = ms
+		}
+		h.mu.Unlock()
+
+		if !exists || (!changed && !d.ForceSend) {
+			continue
+		}
+		payload := map[string]any{
+			"channelId":       channelID,
+			"targetTransport": d.TargetTransport,
+			"reason":          d.Reason,
+		}
+		if d.RTC != nil {
+			payload["rtc"] = d.RTC
+		}
+		if d.MeshTicket != nil {
+			payload["meshTicket"] = d.MeshTicket
+		}
+		h.SendToUser(d.UserID, "transport.switch", payload)
+		h.Broadcast("voice.state_updated", sanitizeVoiceMember(ms))
+	}
 }
 
 func (h *Hub) LeaveVoice(channelID, userID, reason string) bool {
@@ -326,6 +549,9 @@ func (h *Hub) LeaveVoice(channelID, userID, reason string) bool {
 	}
 	h.mu.Unlock()
 	if ok {
+		if h.sfu != nil {
+			h.sfu.RemovePeer(channelID, userID)
+		}
 		h.Broadcast("voice.member_left", map[string]any{
 			"channelId": channelID,
 			"userId":    userID,
@@ -333,6 +559,35 @@ func (h *Hub) LeaveVoice(channelID, userID, reason string) bool {
 		})
 	}
 	return ok
+}
+
+func (h *Hub) SetServerMuted(channelID, userID string, muted bool) (protocol.VoiceMemberState, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	room := h.voiceRooms[channelID]
+	st, ok := room[userID]
+	if !ok {
+		return protocol.VoiceMemberState{}, false
+	}
+	st.ServerMuted = muted
+	room[userID] = st
+	return st, true
+}
+
+func (h *Hub) UpdateVoiceMemberDisplayName(userID, displayName string) {
+	var updated []protocol.VoiceMemberState
+	h.mu.Lock()
+	for _, room := range h.voiceRooms {
+		if st, ok := room[userID]; ok {
+			st.DisplayName = displayName
+			room[userID] = st
+			updated = append(updated, st)
+		}
+	}
+	h.mu.Unlock()
+	for _, st := range updated {
+		h.Broadcast("voice.state_updated", sanitizeVoiceMember(st))
+	}
 }
 
 func (h *Hub) RoomCount(channelID string) int {

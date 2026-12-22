@@ -1,0 +1,13 @@
+/bin/
+/dist/
+/data/
+/vendor/
+/config.yaml
+*.exe
+*.bak
+*.db
+*.db-shm
+*.db-wal
+livekit-server*
+easytier-core*
+

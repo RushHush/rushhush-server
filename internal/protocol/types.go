@@ -1,6 +1,9 @@
 package protocol
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // TransportMode defines a channel's routing policy.
 type TransportMode string
@@ -49,6 +52,7 @@ type ServerInfo struct {
 	P2PEnabled           bool          `json:"p2pEnabled"`
 	SFUEnabled           bool          `json:"sfuEnabled"`
 	GameLanEnabled       bool          `json:"gameLanEnabled"`
+	Capabilities         []string      `json:"capabilities,omitempty"`
 }
 
 // ReadinessResponse matches GET /api/v1/readyz.
@@ -195,6 +199,46 @@ type VoiceMemberState struct {
 	AudioBitrateKbps int             `json:"audioBitrateKbps,omitempty"`
 	VirtualIPv4      string          `json:"virtualIpv4,omitempty"`
 	AudioPort        int             `json:"audioPort,omitempty"`
+	Capabilities     []string        `json:"capabilities,omitempty"`
+}
+
+// NormalizeCapabilities trims, lowercases, drops empties, and deduplicates
+// capability identifiers while preserving first-seen order.
+func NormalizeCapabilities(caps []string) []string {
+	if len(caps) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(caps))
+	out := make([]string, 0, len(caps))
+	for _, raw := range caps {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		if c == "" {
+			continue
+		}
+		if _, exists := seen[c]; exists {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// HasCapability reports whether target is present in caps (case-insensitive, trimmed).
+func HasCapability(caps []string, target string) bool {
+	want := strings.ToLower(strings.TrimSpace(target))
+	if want == "" || len(caps) == 0 {
+		return false
+	}
+	for _, raw := range caps {
+		if strings.ToLower(strings.TrimSpace(raw)) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // NormalizeAudioProfile validates and normalizes a 4-tier Opus profile string.

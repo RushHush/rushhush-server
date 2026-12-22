@@ -19,12 +19,13 @@ import (
 )
 
 type client struct {
-	conn        *websocket.Conn
-	user        protocol.User
-	platform    string
-	supportsP2P bool
-	privacyOnly bool
-	send        chan []byte
+	conn         *websocket.Conn
+	user         protocol.User
+	platform     string
+	supportsP2P  bool
+	capabilities map[string]bool
+	privacyOnly  bool
+	send         chan []byte
 }
 
 type TransportDecision struct {
@@ -96,10 +97,11 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		ID      string `json:"id"`
 		Type    string `json:"type"`
 		Payload struct {
-			AccessToken string `json:"accessToken"`
-			Platform    string `json:"platform"`
-			SupportsP2P bool   `json:"supportsEasyTierP2p"`
-			PrivacyOnly bool   `json:"privacyRelayOnly"`
+			AccessToken  string   `json:"accessToken"`
+			Platform     string   `json:"platform"`
+			SupportsP2P  bool     `json:"supportsEasyTierP2p"`
+			Capabilities []string `json:"capabilities"`
+			PrivacyOnly  bool     `json:"privacyRelayOnly"`
 		} `json:"payload"`
 	}
 	if err := json.Unmarshal(raw, &hello); err != nil || hello.Type != "auth.hello" {
@@ -117,13 +119,24 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	normCaps := protocol.NormalizeCapabilities(hello.Payload.Capabilities)
+	caps := make(map[string]bool, len(normCaps)+1)
+	for _, capName := range normCaps {
+		caps[capName] = true
+	}
+	supportsP2P := hello.Payload.SupportsP2P || caps["mesh.easytier"]
+	if supportsP2P {
+		caps["mesh.easytier"] = true
+	}
+
 	c := &client{
-		conn:        conn,
-		user:        rec.User,
-		platform:    hello.Payload.Platform,
-		supportsP2P: hello.Payload.SupportsP2P,
-		privacyOnly: hello.Payload.PrivacyOnly,
-		send:        make(chan []byte, 64),
+		conn:         conn,
+		user:         rec.User,
+		platform:     hello.Payload.Platform,
+		supportsP2P:  supportsP2P,
+		capabilities: caps,
+		privacyOnly:  hello.Payload.PrivacyOnly,
+		send:         make(chan []byte, 64),
 	}
 	if c.platform == "" {
 		c.platform = "web"
@@ -227,6 +240,49 @@ func (h *Hub) handleMessage(c *client, raw []byte) {
 		return
 	}
 	switch env.Type {
+	case "session.capabilities_update":
+		var p struct {
+			Capabilities []string `json:"capabilities"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return
+		}
+		normCaps := protocol.NormalizeCapabilities(p.Capabilities)
+		newCaps := make(map[string]bool, len(normCaps))
+		for _, capName := range normCaps {
+			newCaps[capName] = true
+		}
+		newSupportsP2P := newCaps["mesh.easytier"]
+
+		type affectedRoom struct {
+			channelID string
+			state     protocol.VoiceMemberState
+		}
+		var affected []affectedRoom
+		h.mu.Lock()
+		c.capabilities = newCaps
+		c.supportsP2P = newSupportsP2P
+		for chID, room := range h.voiceRooms {
+			if st, ok := room[c.user.ID]; ok {
+				st.SupportsP2P = newSupportsP2P
+				if len(normCaps) > 0 {
+					st.Capabilities = append([]string(nil), normCaps...)
+				} else {
+					st.Capabilities = nil
+				}
+				room[c.user.ID] = st
+				affected = append(affected, affectedRoom{channelID: chID, state: st})
+			}
+		}
+		eval := h.transportEvaluator
+		h.mu.Unlock()
+
+		for _, item := range affected {
+			h.Broadcast("voice.state_updated", sanitizeVoiceMember(item.state))
+			if eval != nil {
+				h.ApplyTransportDecisions(item.channelID, eval(item.channelID, c.user.ID, ""))
+			}
+		}
 	case "sys.ping":
 		var p struct {
 			ClientTS int64 `json:"clientTs"`

@@ -1015,3 +1015,223 @@ func TestFourTierAudioProfileAndMultiBitrateCoexistence(t *testing.T) {
 		t.Fatalf("expected Alice(music/128) and Bob(low/32) coexisting in room, got %+v", snap.VoiceStates[ch.ID])
 	}
 }
+
+func TestCapabilityNegotiationAndHotToggle(t *testing.T) {
+	// a) GET /api/v1/server/info reports capabilities based on EasyTier and Game LAN settings.
+	ts, st, _, _, _ := setupTestServerFull(t)
+
+	resp, raw := doJSON(t, "GET", ts.URL+"/api/v1/server/info", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 server/info, got %d: %s", resp.StatusCode, raw)
+	}
+	var info protocol.ServerInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		t.Fatalf("unmarshal server/info: %v", err)
+	}
+	for _, want := range []string{"voice.opus", "storage.presign", "mesh.easytier", "game.lan"} {
+		if !protocol.HasCapability(info.Capabilities, want) {
+			t.Fatalf("expected server/info capabilities to include %q, got %v", want, info.Capabilities)
+		}
+	}
+
+	// Disable Game LAN -> game.lan removed while mesh.easytier stays.
+	gl, err := st.GetGameLanSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gl.Enabled = false
+	if err := st.UpdateGameLanSettings(gl); err != nil {
+		t.Fatal(err)
+	}
+	resp, raw = doJSON(t, "GET", ts.URL+"/api/v1/server/info", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 server/info after disabling game lan, got %d: %s", resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		t.Fatalf("unmarshal server/info: %v", err)
+	}
+	if !protocol.HasCapability(info.Capabilities, "mesh.easytier") || protocol.HasCapability(info.Capabilities, "game.lan") {
+		t.Fatalf("expected mesh.easytier without game.lan, got %v", info.Capabilities)
+	}
+
+	// EasyTier disabled -> neither mesh.easytier nor game.lan advertised.
+	noETCfg := config.Default()
+	noETCfg.Server.DataDir = t.TempDir()
+	noETCfg.Auth.JWTSecret = "test-jwt-secret-key-no-easytier-0123"
+	noETCfg.EasyTier.Enabled = false
+	noETStore, err := store.Open(":memory:", noETCfg)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = noETStore.Close() })
+	noETAuth := auth.NewManager(noETCfg.Auth.JWTSecret, 15*time.Minute)
+	var noETSrv *api.Server
+	noETHub := ws.NewHub(noETStore, noETAuth, func() protocol.ServerInfo { return noETSrv.ServerInfo() })
+	noETSrv = api.New(noETCfg, "test", noETStore, noETAuth, nil, noETHub, nil, nil)
+	noETTS := httptest.NewServer(noETSrv.Handler())
+	t.Cleanup(noETTS.Close)
+
+	resp, raw = doJSON(t, "GET", noETTS.URL+"/api/v1/server/info", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 server/info (no easytier), got %d: %s", resp.StatusCode, raw)
+	}
+	info = protocol.ServerInfo{}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		t.Fatalf("unmarshal server/info (no easytier): %v", err)
+	}
+	if !protocol.HasCapability(info.Capabilities, "voice.opus") || !protocol.HasCapability(info.Capabilities, "storage.presign") {
+		t.Fatalf("expected base capabilities when easytier disabled, got %v", info.Capabilities)
+	}
+	if protocol.HasCapability(info.Capabilities, "mesh.easytier") || protocol.HasCapability(info.Capabilities, "game.lan") {
+		t.Fatalf("did not expect mesh.easytier/game.lan when easytier disabled, got %v", info.Capabilities)
+	}
+
+	// b) POST /api/v1/channels/{id}/join using capabilities.features without legacy boolean.
+	aliceHash, err := auth.HashPassword("AlicePass123!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateUser("cap_alice", "CapAlice", aliceHash, protocol.RoleMember, false); err != nil {
+		t.Fatal(err)
+	}
+	bobHash, err := auth.HashPassword("BobPass123!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateUser("cap_bob", "CapBob", bobHash, protocol.RoleMember, false); err != nil {
+		t.Fatal(err)
+	}
+	resp, aliceRaw := doJSON(t, "POST", ts.URL+"/api/v1/auth/login", "", map[string]any{"username": "cap_alice", "password": "AlicePass123!", "platform": "desktop"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("alice login failed: %d %s", resp.StatusCode, aliceRaw)
+	}
+	var aliceAuth protocol.AuthResponse
+	_ = json.Unmarshal(aliceRaw, &aliceAuth)
+
+	resp, bobRaw := doJSON(t, "POST", ts.URL+"/api/v1/auth/login", "", map[string]any{"username": "cap_bob", "password": "BobPass123!", "platform": "desktop"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bob login failed: %d %s", resp.StatusCode, bobRaw)
+	}
+	var bobAuth protocol.AuthResponse
+	_ = json.Unmarshal(bobRaw, &bobAuth)
+
+	// Authenticate Alice via WS using new capabilities field (supportsEasyTierP2p omitted).
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	aliceWS, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial alice: %v", err)
+	}
+	defer aliceWS.Close(websocket.StatusNormalClosure, "")
+	writeWS := func(conn *websocket.Conn, msg map[string]any) {
+		t.Helper()
+		b, _ := json.Marshal(msg)
+		if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+			t.Fatalf("ws write: %v", err)
+		}
+	}
+	writeWS(aliceWS, map[string]any{
+		"id":   "h-cap-a",
+		"type": "auth.hello",
+		"payload": map[string]any{
+			"accessToken":  aliceAuth.Tokens.AccessToken,
+			"platform":     "desktop",
+			"capabilities": []string{"mesh.easytier", " MESH.EASYTIER ", "custom.cap"},
+		},
+	})
+	_ = waitForWSEvent(t, aliceWS, "session.snapshot")
+
+	// Alice joins ch_squad with features: ["mesh.easytier"] and supportsEasyTierP2p omitted -> p2p_direct.
+	resp, raw = doJSON(t, "POST", ts.URL+"/api/v1/channels/ch_squad/join", aliceAuth.Tokens.AccessToken, map[string]any{
+		"capabilities": map[string]any{
+			"platform": "desktop",
+			"features": []string{"mesh.easytier", "mesh.easytier", "voice.opus"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("alice join failed: %d %s", resp.StatusCode, raw)
+	}
+	var aliceJoin protocol.JoinChannelResponse
+	_ = json.Unmarshal(raw, &aliceJoin)
+	if aliceJoin.InitialTransport != protocol.ActiveP2PDirect || aliceJoin.MeshTicket == nil {
+		t.Fatalf("expected alice p2p_direct with meshTicket via features, got %+v", aliceJoin)
+	}
+	joinedEv := waitForWSEvent(t, aliceWS, "voice.member_joined")
+	var joinedPayload struct {
+		Member protocol.VoiceMemberState `json:"member"`
+	}
+	if err := json.Unmarshal(joinedEv.Payload, &joinedPayload); err != nil {
+		t.Fatalf("unmarshal voice.member_joined: %v", err)
+	}
+	if !joinedPayload.Member.SupportsP2P || len(joinedPayload.Member.Capabilities) != 2 || !protocol.HasCapability(joinedPayload.Member.Capabilities, "mesh.easytier") {
+		t.Fatalf("expected deduplicated member capabilities with supportsP2p=true, got %+v", joinedPayload.Member)
+	}
+
+	// Bob joins ch_lobby with features: [] -> sfu fallback.
+	resp, raw = doJSON(t, "POST", ts.URL+"/api/v1/channels/ch_lobby/join", bobAuth.Tokens.AccessToken, map[string]any{
+		"capabilities": map[string]any{
+			"platform": "desktop",
+			"features": []string{},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bob join failed: %d %s", resp.StatusCode, raw)
+	}
+	var bobJoin protocol.JoinChannelResponse
+	_ = json.Unmarshal(raw, &bobJoin)
+	if bobJoin.InitialTransport != protocol.ActiveSFU || bobJoin.MeshTicket != nil {
+		t.Fatalf("expected bob sfu fallback with empty features, got %+v", bobJoin)
+	}
+
+	// c) Mid-call session.capabilities_update disables EasyTier -> updates VoiceMemberState & switches to sfu.
+	writeWS(aliceWS, map[string]any{
+		"id":   "cap-off",
+		"type": "session.capabilities_update",
+		"payload": map[string]any{
+			"capabilities": []string{},
+		},
+	})
+	updOff := waitForWSEvent(t, aliceWS, "voice.state_updated")
+	var stateOff protocol.VoiceMemberState
+	if err := json.Unmarshal(updOff.Payload, &stateOff); err != nil {
+		t.Fatalf("unmarshal voice.state_updated (off): %v", err)
+	}
+	if stateOff.UserID != aliceAuth.User.ID || stateOff.SupportsP2P || len(stateOff.Capabilities) != 0 {
+		t.Fatalf("expected alice supportsP2p=false and empty capabilities, got %+v", stateOff)
+	}
+	swOff := waitForWSEvent(t, aliceWS, "transport.switch")
+	if !strings.Contains(string(swOff.Payload), `"targetTransport":"sfu"`) {
+		t.Fatalf("expected transport.switch to sfu on capability disable, got %s", swOff.Payload)
+	}
+	// ApplyTransportDecisions also broadcasts voice.state_updated with activeTransport=sfu.
+	updOffApplied := waitForWSEvent(t, aliceWS, "voice.state_updated")
+	var stateOffApplied protocol.VoiceMemberState
+	if err := json.Unmarshal(updOffApplied.Payload, &stateOffApplied); err != nil {
+		t.Fatalf("unmarshal voice.state_updated (off applied): %v", err)
+	}
+	if stateOffApplied.ActiveTransport != protocol.ActiveSFU || stateOffApplied.SupportsP2P {
+		t.Fatalf("expected activeTransport=sfu and supportsP2p=false after switch, got %+v", stateOffApplied)
+	}
+
+	// Re-enabling mesh.easytier mid-call updates VoiceMemberState & restores p2p_direct.
+	writeWS(aliceWS, map[string]any{
+		"id":   "cap-on",
+		"type": "session.capabilities_update",
+		"payload": map[string]any{
+			"capabilities": []string{"mesh.easytier"},
+		},
+	})
+	updOn := waitForWSEvent(t, aliceWS, "voice.state_updated")
+	var stateOn protocol.VoiceMemberState
+	if err := json.Unmarshal(updOn.Payload, &stateOn); err != nil {
+		t.Fatalf("unmarshal voice.state_updated (on): %v", err)
+	}
+	if stateOn.UserID != aliceAuth.User.ID || !stateOn.SupportsP2P || !protocol.HasCapability(stateOn.Capabilities, "mesh.easytier") {
+		t.Fatalf("expected alice supportsP2p=true with mesh.easytier on re-enable, got %+v", stateOn)
+	}
+	swOn := waitForWSEvent(t, aliceWS, "transport.switch")
+	if !strings.Contains(string(swOn.Payload), `"targetTransport":"p2p_direct"`) {
+		t.Fatalf("expected transport.switch to p2p_direct on capability re-enable, got %s", swOn.Payload)
+	}
+}

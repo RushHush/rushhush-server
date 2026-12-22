@@ -166,6 +166,13 @@ func (s *Server) ServerInfo() protocol.ServerInfo {
 		defMode = st.DefaultTransportMode
 	}
 	gl, _ := s.store.GetGameLanSettings()
+	caps := []string{"voice.opus", "storage.presign"}
+	if s.cfg.EasyTier.Enabled {
+		caps = append(caps, "mesh.easytier")
+		if gl.Enabled {
+			caps = append(caps, "game.lan")
+		}
+	}
 	return protocol.ServerInfo{
 		Name:                 name,
 		Version:              s.version,
@@ -175,6 +182,7 @@ func (s *Server) ServerInfo() protocol.ServerInfo {
 		P2PEnabled:           s.cfg.EasyTier.Enabled,
 		SFUEnabled:           s.cfg.SFU.Enabled && s.sfu != nil,
 		GameLanEnabled:       gl.Enabled && s.cfg.EasyTier.Enabled,
+		Capabilities:         caps,
 	}
 }
 
@@ -628,8 +636,9 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 		Password         string `json:"password"`
 		PrivacyRelayOnly bool   `json:"privacyRelayOnly"`
 		Capabilities     struct {
-			SupportsP2P bool   `json:"supportsEasyTierP2p"`
-			Platform    string `json:"platform"`
+			SupportsP2P bool     `json:"supportsEasyTierP2p"`
+			Platform    string   `json:"platform"`
+			Features    []string `json:"features"`
 		} `json:"capabilities"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
@@ -645,6 +654,12 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Capabilities.Platform == "" {
 		req.Capabilities.Platform = "web"
+	}
+	supportsP2P := req.Capabilities.SupportsP2P || protocol.HasCapability(req.Capabilities.Features, "mesh.easytier")
+	req.Capabilities.SupportsP2P = supportsP2P
+	memberCaps := protocol.NormalizeCapabilities(req.Capabilities.Features)
+	if supportsP2P && !protocol.HasCapability(memberCaps, "mesh.easytier") {
+		memberCaps = append(memberCaps, "mesh.easytier")
 	}
 	if ch.TransportMode == protocol.TransportP2P && !req.Capabilities.SupportsP2P {
 		writeErr(w, http.StatusForbidden, "CHANNEL_P2P_ONLY", "This channel requires a native desktop/mobile client supporting EasyTier P2P.")
@@ -687,6 +702,7 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 		ActiveTransport:  initial,
 		AudioTier:        chTier,
 		AudioBitrateKbps: protocol.AudioProfileBitrateKbps(chTier),
+		Capabilities:     memberCaps,
 	}
 	if ticket != nil {
 		member.VirtualIPv4 = ticket.VirtualIPv4

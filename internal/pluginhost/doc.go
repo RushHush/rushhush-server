@@ -58,6 +58,12 @@
 //	                                                              (text 1..4000 B), -3 per-call limit (5),
 //	                                                              -4 messaging unavailable; messages are sent
 //	                                                              after the guest call returns successfully
+//	ui_publish(sptr, slen, nptr, nlen i32) -> i32                 ui.slots + ui.mode=="declarative"; server
+//	                                                              no-op stub: 0 valid bounds/UTF-8 (slot
+//	                                                              1..64 B, nodes 1..256 KiB), -2 bad args
+//	ui_clear(sptr, slen i32) -> i32                               ui.slots + ui.mode=="declarative"; server
+//	                                                              no-op stub: 0 valid (slen==0 clears all,
+//	                                                              slot <=64 B UTF-8), -2 bad args
 //
 // # Storage layout
 //

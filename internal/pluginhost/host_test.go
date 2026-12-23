@@ -13,6 +13,311 @@ import (
 	"time"
 )
 
+// ulebEncode encodes v as unsigned LEB128 for minimal inline wasm test modules.
+func ulebEncode(v uint32) []byte {
+	var out []byte
+	for {
+		b := byte(v & 0x7f)
+		v >>= 7
+		if v != 0 {
+			out = append(out, b|0x80)
+			continue
+		}
+		return append(out, b)
+	}
+}
+
+func slebEncode(v int32) []byte {
+	var out []byte
+	for {
+		b := byte(v & 0x7f)
+		v >>= 7
+		if (v == 0 && b&0x40 == 0) || (v == -1 && b&0x40 != 0) {
+			return append(out, b)
+		}
+		out = append(out, b|0x80)
+	}
+}
+
+func wasmSection(id byte, payload []byte) []byte {
+	return append(append([]byte{id}, ulebEncode(uint32(len(payload)))...), payload...)
+}
+
+func wasmName(s string) []byte {
+	return append(ulebEncode(uint32(len(s))), s...)
+}
+
+func wasmVec(items ...[]byte) []byte {
+	out := ulebEncode(uint32(len(items)))
+	for _, it := range items {
+		out = append(out, it...)
+	}
+	return out
+}
+
+func wasmI32Const(v int32) []byte {
+	return append([]byte{0x41}, slebEncode(v)...)
+}
+
+func wasmCall(idx uint32) []byte {
+	return append([]byte{0x10}, ulebEncode(idx)...)
+}
+
+func wasmCat(parts ...[]byte) []byte {
+	var out []byte
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
+}
+
+// assertI32Eq emits code returning errCode if the i32 on top of the stack != want.
+func assertI32Eq(want, errCode int32) []byte {
+	// i32.ne; if (void) { return errCode; }
+	return wasmCat(
+		wasmI32Const(want), []byte{0x47}, // i32.ne
+		[]byte{0x04, 0x40}, // if void
+		wasmI32Const(errCode), []byte{0x0f}, // return errCode
+		[]byte{0x0b}, // end
+	)
+}
+
+// declarativeTestWasm builds a minimal cross-platform wasm module importing
+// rushhush.ui_publish, rushhush.ui_clear and rushhush.message_send.
+// rh_init exercises valid, empty, oversized, invalid-UTF-8 and OOB calls and
+// returns non-zero on any unexpected return code.
+// rh_on_event calls ui_publish, ui_clear and message_send("general", "decl-ok").
+func declarativeTestWasm() []byte {
+	const (
+		i32 = 0x7f
+
+		fnUIPublish   = 0
+		fnUIClear     = 1
+		fnMessageSend = 2
+		fnAlloc       = 3
+		fnInit        = 4
+		fnOnEvent     = 5
+	)
+	const (
+		slotStr    = "SettingsPluginPanel"
+		nodesStr   = `[{"type":"text","text":"hi"}]`
+		channelStr = "general"
+		msgStr     = "decl-ok"
+
+		slotOff    = 0
+		nodesOff   = 64
+		channelOff = 128
+		msgOff     = 160
+		badUTF8Off = 192
+
+		oobPtr = -65536 // 0xFFFF0000 as uint32
+	)
+	types := wasmVec(
+		// 0: (i32, i32, i32, i32) -> i32 (ui_publish, message_send)
+		[]byte{0x60, 0x04, i32, i32, i32, i32, 0x01, i32},
+		// 1: (i32, i32) -> i32 (ui_clear)
+		[]byte{0x60, 0x02, i32, i32, 0x01, i32},
+		// 2: (i32) -> i32 (rh_alloc)
+		[]byte{0x60, 0x01, i32, 0x01, i32},
+		// 3: () -> i32 (rh_init)
+		[]byte{0x60, 0x00, 0x01, i32},
+		// 4: (i32, i32, i32) -> i32 (rh_on_event)
+		[]byte{0x60, 0x03, i32, i32, i32, 0x01, i32},
+	)
+	imports := wasmVec(
+		wasmCat(wasmName("rushhush"), wasmName("ui_publish"), []byte{0x00, 0x00}),
+		wasmCat(wasmName("rushhush"), wasmName("ui_clear"), []byte{0x00, 0x01}),
+		wasmCat(wasmName("rushhush"), wasmName("message_send"), []byte{0x00, 0x00}),
+	)
+	funcs := wasmVec([]byte{0x02}, []byte{0x03}, []byte{0x04})
+	memory := wasmVec([]byte{0x00, 0x01}) // min 1 page (64 KiB)
+	exports := wasmVec(
+		wasmCat(wasmName("memory"), []byte{0x02, 0x00}),
+		wasmCat(wasmName("rh_alloc"), []byte{0x00}, ulebEncode(fnAlloc)),
+		wasmCat(wasmName("rh_init"), []byte{0x00}, ulebEncode(fnInit)),
+		wasmCat(wasmName("rh_on_event"), []byte{0x00}, ulebEncode(fnOnEvent)),
+	)
+	initBody := wasmCat(
+		// 1: valid ui_publish -> 0
+		wasmI32Const(slotOff), wasmI32Const(int32(len(slotStr))), wasmI32Const(nodesOff), wasmI32Const(int32(len(nodesStr))), wasmCall(fnUIPublish),
+		assertI32Eq(0, 1),
+		// 2: ui_publish OOB slot ptr -> -2
+		wasmI32Const(oobPtr), wasmI32Const(4), wasmI32Const(nodesOff), wasmI32Const(int32(len(nodesStr))), wasmCall(fnUIPublish),
+		assertI32Eq(-2, 2),
+		// 3: ui_publish OOB nodes ptr -> -2
+		wasmI32Const(slotOff), wasmI32Const(int32(len(slotStr))), wasmI32Const(oobPtr), wasmI32Const(4), wasmCall(fnUIPublish),
+		assertI32Eq(-2, 3),
+		// 4: ui_publish empty slot -> -2
+		wasmI32Const(slotOff), wasmI32Const(0), wasmI32Const(nodesOff), wasmI32Const(int32(len(nodesStr))), wasmCall(fnUIPublish),
+		assertI32Eq(-2, 4),
+		// 5: ui_publish empty nodes -> -2
+		wasmI32Const(slotOff), wasmI32Const(int32(len(slotStr))), wasmI32Const(nodesOff), wasmI32Const(0), wasmCall(fnUIPublish),
+		assertI32Eq(-2, 5),
+		// 6: ui_publish oversized slot (>64) -> -2
+		wasmI32Const(slotOff), wasmI32Const(65), wasmI32Const(nodesOff), wasmI32Const(int32(len(nodesStr))), wasmCall(fnUIPublish),
+		assertI32Eq(-2, 6),
+		// 7: ui_publish oversized nodes (>256 KiB) -> -2
+		wasmI32Const(slotOff), wasmI32Const(int32(len(slotStr))), wasmI32Const(nodesOff), wasmI32Const(256<<10+1), wasmCall(fnUIPublish),
+		assertI32Eq(-2, 7),
+		// 8: ui_publish invalid UTF-8 slot -> -2
+		wasmI32Const(badUTF8Off), wasmI32Const(2), wasmI32Const(nodesOff), wasmI32Const(int32(len(nodesStr))), wasmCall(fnUIPublish),
+		assertI32Eq(-2, 8),
+		// 9: ui_publish invalid UTF-8 nodes -> -2
+		wasmI32Const(slotOff), wasmI32Const(int32(len(slotStr))), wasmI32Const(badUTF8Off), wasmI32Const(2), wasmCall(fnUIPublish),
+		assertI32Eq(-2, 9),
+		// 10: valid ui_clear(slot) -> 0
+		wasmI32Const(slotOff), wasmI32Const(int32(len(slotStr))), wasmCall(fnUIClear),
+		assertI32Eq(0, 10),
+		// 11: valid ui_clear(clear-all, slen=0) -> 0
+		wasmI32Const(0), wasmI32Const(0), wasmCall(fnUIClear),
+		assertI32Eq(0, 11),
+		// 12: ui_clear OOB slot ptr -> -2
+		wasmI32Const(oobPtr), wasmI32Const(4), wasmCall(fnUIClear),
+		assertI32Eq(-2, 12),
+		// 13: ui_clear oversized slot (>64) -> -2
+		wasmI32Const(slotOff), wasmI32Const(65), wasmCall(fnUIClear),
+		assertI32Eq(-2, 13),
+		// 14: ui_clear invalid UTF-8 slot -> -2
+		wasmI32Const(badUTF8Off), wasmI32Const(2), wasmCall(fnUIClear),
+		assertI32Eq(-2, 14),
+		wasmI32Const(0),
+	)
+	eventBody := wasmCat(
+		wasmI32Const(slotOff), wasmI32Const(int32(len(slotStr))), wasmI32Const(nodesOff), wasmI32Const(int32(len(nodesStr))), wasmCall(fnUIPublish),
+		assertI32Eq(0, 20),
+		wasmI32Const(slotOff), wasmI32Const(int32(len(slotStr))), wasmCall(fnUIClear),
+		assertI32Eq(0, 21),
+		wasmI32Const(channelOff), wasmI32Const(int32(len(channelStr))), wasmI32Const(msgOff), wasmI32Const(int32(len(msgStr))), wasmCall(fnMessageSend),
+		assertI32Eq(0, 22),
+		wasmI32Const(0),
+	)
+	wrapBody := func(body []byte) []byte {
+		b := wasmCat([]byte{0x00}, body, []byte{0x0b}) // 0 locals + body + end
+		return append(ulebEncode(uint32(len(b))), b...)
+	}
+	code := wasmVec(
+		wrapBody(wasmI32Const(1024)), // rh_alloc returns fixed buffer at offset 1024
+		wrapBody(initBody),
+		wrapBody(eventBody),
+	)
+	dataSeg := func(off int32, b []byte) []byte {
+		return wasmCat([]byte{0x00}, wasmI32Const(off), []byte{0x0b}, ulebEncode(uint32(len(b))), b)
+	}
+	data := wasmVec(
+		dataSeg(slotOff, []byte(slotStr)),
+		dataSeg(nodesOff, []byte(nodesStr)),
+		dataSeg(channelOff, []byte(channelStr)),
+		dataSeg(msgOff, []byte(msgStr)),
+		dataSeg(badUTF8Off, []byte{0xff, 0xfe}),
+	)
+	return wasmCat(
+		[]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00},
+		wasmSection(1, types),
+		wasmSection(2, imports),
+		wasmSection(3, funcs),
+		wasmSection(5, memory),
+		wasmSection(7, exports),
+		wasmSection(10, code),
+		wasmSection(11, data),
+	)
+}
+
+func TestHostDeclarativeUIStubsAllowedAndRoundtrip(t *testing.T) {
+	th := newTestHost(t, nil)
+	ctx := context.Background()
+	pkg := signedPackage(t, th.priv, map[string][]byte{
+		"manifest.json": wasmManifest("test.decl", "1.0.0", []string{"message.read", "message.send", "ui.slots"}, map[string]any{
+			"platforms": []string{"server", "desktop"},
+			"ui": map[string]any{
+				"mode":  "declarative",
+				"slots": []string{"SettingsPluginPanel"},
+			},
+		}),
+		"plugin.wasm": declarativeTestWasm(),
+	}, true)
+	if _, err := th.Install(ctx, pkg); err != nil {
+		t.Fatalf("install declarative plugin: %v", err)
+	}
+	if err := th.Enable(ctx, "test.decl"); err != nil {
+		t.Fatalf("enable declarative plugin (rh_init checks stub return codes): %v", err)
+	}
+	th.OnMessageCreated(MessageEvent{ChannelID: "general", MessageID: "m1", AuthorID: "u1", AuthorName: "Ann", Content: "!status", CreatedAt: "2026-12-23T12:00:00Z"})
+	waitFor(t, "declarative plugin message", func() bool { return th.msgr.count() == 1 })
+	m := th.msgr.msgs[0]
+	if m.pluginID != "test.decl" || m.channelID != "general" || m.content != "decl-ok" {
+		t.Fatalf("unexpected message: %+v", m)
+	}
+	if info, _ := th.Get("test.decl"); info.State != StateEnabled {
+		t.Fatalf("unexpected state after event: %+v", info)
+	}
+}
+
+func TestHostDeclarativeUIImportPolicy(t *testing.T) {
+	th := newTestHost(t, nil)
+	ctx := context.Background()
+	wasm := declarativeTestWasm()
+
+	deniedCases := []struct {
+		name  string
+		perms []string
+		extra map[string]any
+	}{
+		{
+			name:  "missing ui.slots permission",
+			perms: []string{"message.read", "message.send"},
+			extra: map[string]any{"ui": map[string]any{"mode": "declarative", "slots": []string{"SettingsPluginPanel"}}},
+		},
+		{
+			name:  "ui.mode none",
+			perms: []string{"message.read", "message.send", "ui.slots"},
+			extra: map[string]any{"ui": map[string]any{"mode": "none"}},
+		},
+		{
+			name:  "ui.mode canvas",
+			perms: []string{"message.read", "message.send", "ui.slots"},
+			extra: map[string]any{"ui": map[string]any{"mode": "canvas", "slots": []string{"SettingsPluginPanel"}}},
+		},
+		{
+			name:  "ui omitted",
+			perms: []string{"message.read", "message.send", "ui.slots"},
+			extra: nil,
+		},
+	}
+
+	for i, tc := range deniedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := fmt.Sprintf("test.decldeny%d", i)
+			pkg := signedPackage(t, th.priv, map[string][]byte{
+				"manifest.json": wasmManifest(id, "1.0.0", tc.perms, tc.extra),
+				"plugin.wasm":   wasm,
+			}, true)
+			_, err := th.Install(ctx, pkg)
+			if !errors.Is(err, ErrImportDenied) {
+				t.Fatalf("%s: expected ErrImportDenied, got %v", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), "ui_publish") || !strings.Contains(err.Error(), "ui_clear") {
+				t.Fatalf("%s: error should name denied imports, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// Wrong signature on ui_publish must be rejected as ErrModuleInvalid even when allowed.
+	badSig := wasmCat(
+		[]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00},
+		wasmSection(1, wasmVec([]byte{0x60, 0x00, 0x00})), // () -> ()
+		wasmSection(2, wasmVec(wasmCat(wasmName("rushhush"), wasmName("ui_publish"), []byte{0x00, 0x00}))),
+	)
+	badSigPkg := signedPackage(t, th.priv, map[string][]byte{
+		"manifest.json": wasmManifest("test.declbadsig", "1.0.0", []string{"ui.slots"}, map[string]any{
+			"ui": map[string]any{"mode": "declarative", "slots": []string{"SettingsPluginPanel"}},
+		}),
+		"plugin.wasm": badSig,
+	}, true)
+	if _, err := th.Install(ctx, badSigPkg); !errors.Is(err, ErrModuleInvalid) {
+		t.Fatalf("bad ui_publish signature: expected ErrModuleInvalid, got %v", err)
+	}
+}
+
 type recordedMessage struct{ pluginID, pluginName, channelID, content string }
 
 type fakeMessenger struct {

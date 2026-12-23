@@ -1,6 +1,7 @@
 package sfu
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -68,10 +69,13 @@ type sfuPeer struct {
 
 	mu                 sync.Mutex
 	localTracks        map[string]*peerSender // keyed by source userID
+	forwardedOnce      map[string]bool        // keyed by dst userID
+	writeErrLogged     map[string]bool        // keyed by dst userID
 	pendingCandidates  []webrtc.ICECandidateInit
 	remoteDescSet      bool
 	renegotiatePending bool
 
+	connected       atomic.Bool
 	serverMuted     atomic.Bool
 	speakingUntilMs atomic.Int64
 	closed          atomic.Bool
@@ -203,7 +207,8 @@ func (s *SFU) HandleOffer(channelID, userID, sdp string) error {
 	s.mu.Unlock()
 
 	if existing != nil && !existing.closed.Load() {
-		return s.answerPeer(existing, sdp)
+		log.Printf("[sfu] replacing existing peer user=%s room=%s on new offer", userID, channelID)
+		s.removePeerInternal(channelID, userID, existing)
 	}
 
 	pc, err := s.api.NewPeerConnection(webrtc.Configuration{ICEServers: s.iceServers})
@@ -212,10 +217,12 @@ func (s *SFU) HandleOffer(channelID, userID, sdp string) error {
 	}
 
 	peer := &sfuPeer{
-		userID:      userID,
-		channelID:   channelID,
-		pc:          pc,
-		localTracks: make(map[string]*peerSender),
+		userID:         userID,
+		channelID:      channelID,
+		pc:             pc,
+		localTracks:    make(map[string]*peerSender),
+		forwardedOnce:  make(map[string]bool),
+		writeErrLogged: make(map[string]bool),
 	}
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -229,7 +236,12 @@ func (s *SFU) HandleOffer(channelID, userID, sdp string) error {
 	})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+		log.Printf("[sfu] peer=%s room=%s state=%s", userID, channelID, state)
+		switch state {
+		case webrtc.PeerConnectionStateConnected:
+			peer.connected.Store(true)
+			go s.onPeerConnected(peer)
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 			if !peer.closed.Load() {
 				log.Printf("[sfu] peer %s in %s state=%s, cleaning up", userID, channelID, state)
 				s.RemovePeerIfSame(channelID, userID, peer)
@@ -333,6 +345,7 @@ func (s *SFU) HandleAnswer(channelID, userID, sdp string) error {
 	needReneg := peer.renegotiatePending
 	peer.renegotiatePending = false
 	peer.mu.Unlock()
+	log.Printf("[sfu] renegotiate answer applied user=%s room=%s", userID, channelID)
 
 	if needReneg {
 		s.renegotiate(peer)
@@ -478,16 +491,52 @@ func (s *SFU) removeSenderTrack(dst *sfuPeer, sourceUserID string) bool {
 	return true
 }
 
+func (s *SFU) onPeerConnected(peer *sfuPeer) {
+	if peer.closed.Load() {
+		return
+	}
+	s.mu.RLock()
+	room := s.rooms[peer.channelID]
+	var existingIDs []string
+	if room != nil {
+		for otherID, other := range room.peers {
+			if otherID != peer.userID && !other.closed.Load() {
+				existingIDs = append(existingIDs, otherID)
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	added := false
+	for _, otherID := range existingIDs {
+		if s.addSenderTrack(peer, otherID) {
+			added = true
+		}
+	}
+
+	peer.mu.Lock()
+	pending := peer.renegotiatePending
+	if added || pending {
+		peer.renegotiatePending = false
+	}
+	peer.mu.Unlock()
+
+	if added || pending {
+		s.renegotiate(peer)
+	}
+}
+
 func (s *SFU) renegotiate(peer *sfuPeer) {
 	if peer.closed.Load() {
 		return
 	}
 	peer.mu.Lock()
-	if peer.pc.SignalingState() != webrtc.SignalingStateStable {
+	if !peer.connected.Load() || peer.pc.SignalingState() != webrtc.SignalingStateStable {
 		peer.renegotiatePending = true
 		peer.mu.Unlock()
 		return
 	}
+	trackCount := len(peer.localTracks)
 	offer, err := peer.pc.CreateOffer(nil)
 	if err != nil {
 		peer.mu.Unlock()
@@ -501,6 +550,7 @@ func (s *SFU) renegotiate(peer *sfuPeer) {
 	}
 	peer.mu.Unlock()
 
+	log.Printf("[sfu] renegotiate offer sent user=%s room=%s tracks=%d", peer.userID, peer.channelID, trackCount)
 	s.sendToUser(peer.userID, "sfu.offer", map[string]any{
 		"channelId": peer.channelID,
 		"sdp":       offer.SDP,
@@ -527,6 +577,11 @@ func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
 		}
 	}
 
+	type forwardTarget struct {
+		userID string
+		track  *webrtc.TrackLocalStaticRTP
+	}
+
 	for {
 		pkt, _, err := remote.ReadRTP()
 		if err != nil {
@@ -546,7 +601,7 @@ func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
 
 		s.mu.RLock()
 		room = s.rooms[src.channelID]
-		var targets []*webrtc.TrackLocalStaticRTP
+		var targets []forwardTarget
 		if room != nil {
 			for _, other := range room.peers {
 				if other.userID == src.userID || other.closed.Load() {
@@ -554,7 +609,7 @@ func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
 				}
 				other.mu.Lock()
 				if ps := other.localTracks[src.userID]; ps != nil {
-					targets = append(targets, ps.track)
+					targets = append(targets, forwardTarget{userID: other.userID, track: ps.track})
 				}
 				other.mu.Unlock()
 			}
@@ -563,7 +618,27 @@ func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
 
 		for _, t := range targets {
 			cp := *pkt
-			_ = t.WriteRTP(&cp)
+			if wErr := t.track.WriteRTP(&cp); wErr == nil {
+				src.mu.Lock()
+				first := !src.forwardedOnce[t.userID]
+				if first {
+					src.forwardedOnce[t.userID] = true
+				}
+				src.mu.Unlock()
+				if first {
+					log.Printf("[sfu] forwarding audio src=%s -> dst=%s room=%s", src.userID, t.userID, src.channelID)
+				}
+			} else if !errors.Is(wErr, io.ErrClosedPipe) {
+				src.mu.Lock()
+				firstErr := !src.writeErrLogged[t.userID]
+				if firstErr {
+					src.writeErrLogged[t.userID] = true
+				}
+				src.mu.Unlock()
+				if firstErr {
+					log.Printf("[sfu] write rtp failed src=%s -> dst=%s room=%s: %v", src.userID, t.userID, src.channelID, wErr)
+				}
+			}
 		}
 	}
 }

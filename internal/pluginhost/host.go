@@ -254,19 +254,12 @@ func (h *Host) install(ctx context.Context, data []byte, entry *IndexEntry) (Inf
 		return Info{}, err
 	}
 
-	h.mu.Lock()
+	h.mu.RLock()
 	p, existed := h.plugins[m.ID]
-	if !existed {
-		p = &plugin{id: m.ID, state: StateDisabled}
-		h.plugins[m.ID] = p
+	h.mu.RUnlock()
+	if existed {
+		h.stopPlugin(p, StateDisabled, "")
 	}
-	h.mu.Unlock()
-	if !existed {
-		if prev, err := readState(idDir); err == nil {
-			p.enabled = prev.Enabled // reinstall over an on-disk plugin unknown to this process
-		}
-	}
-	h.stopPlugin(p, StateDisabled, "")
 
 	final := filepath.Join(idDir, m.Version)
 	var old string
@@ -286,10 +279,28 @@ func (h *Host) install(ctx context.Context, data []byte, entry *IndexEntry) (Inf
 	}
 	cleanupVersions(idDir, m.Version)
 
-	p.mu.Lock()
-	p.version, p.dir, p.res, p.lastErr = m.Version, final, res, ""
-	enabled := p.enabled
-	p.mu.Unlock()
+	var enabled bool
+	if existed {
+		p.mu.Lock()
+		p.version, p.dir, p.res, p.lastErr = m.Version, final, res, ""
+		enabled = p.enabled
+		p.mu.Unlock()
+	} else {
+		if prev, err := readState(idDir); err == nil {
+			enabled = prev.Enabled // reinstall over an on-disk plugin unknown to this process
+		}
+		p = &plugin{
+			id:      m.ID,
+			version: m.Version,
+			dir:     final,
+			res:     res,
+			enabled: enabled,
+			state:   StateDisabled,
+		}
+		h.mu.Lock()
+		h.plugins[m.ID] = p
+		h.mu.Unlock()
+	}
 	if err := writeState(idDir, persistedState{Version: m.Version, Enabled: enabled}); err != nil {
 		return h.info(p), err
 	}
@@ -327,15 +338,19 @@ func (h *Host) LoadInstalled(ctx context.Context) error {
 			h.mu.Unlock()
 			return ErrClosed
 		}
-		p, ok := h.plugins[id]
-		if !ok {
-			p = &plugin{id: id, state: StateDisabled}
-			h.plugins[id] = p
+		if _, already := h.plugins[id]; already {
+			h.mu.Unlock()
+			continue
 		}
+		p := &plugin{
+			id:      id,
+			version: st.Version,
+			dir:     filepath.Join(idDir, st.Version),
+			enabled: st.Enabled,
+			state:   StateDisabled,
+		}
+		h.plugins[id] = p
 		h.mu.Unlock()
-		p.mu.Lock()
-		p.version, p.dir, p.enabled = st.Version, filepath.Join(idDir, st.Version), st.Enabled
-		p.mu.Unlock()
 		if !st.Enabled {
 			if _, err := h.verifyInstalled(p); err != nil {
 				h.setError(p, err)
@@ -517,12 +532,15 @@ func (h *Host) dispatch(kind uint32, perm string, payload []byte) {
 			continue
 		}
 		if !in.enqueue(pendingEvent{kind: kind, payload: payload}) {
+			var dropped uint64
 			p.mu.Lock()
-			p.dropped++
-			n := p.dropped
+			if p.inst == in {
+				p.dropped++
+				dropped = p.dropped
+			}
 			p.mu.Unlock()
-			if n == 1 || n%100 == 0 {
-				h.logf("[plugins] %s event queue full, dropped %d event(s)", p.id, n)
+			if dropped == 1 || (dropped > 0 && dropped%100 == 0) {
+				h.logf("[plugins] %s event queue full, dropped %d event(s)", p.id, dropped)
 			}
 		}
 	}
@@ -570,16 +588,22 @@ func (h *Host) startPlugin(ctx context.Context, p *plugin) error {
 		h.setError(p, err)
 		return err
 	}
-	if p.kv == nil && res.Manifest.HasPermission("storage.kv") {
-		kv, err := openKV(filepath.Join(h.opts.Dir, p.id, "kv.json"))
-		if err != nil {
-			err = fmt.Errorf("open kv store: %w", err)
+	p.mu.Lock()
+	kv := p.kv
+	p.mu.Unlock()
+	if kv == nil && res.Manifest.HasPermission("storage.kv") {
+		var kerr error
+		kv, kerr = openKV(filepath.Join(h.opts.Dir, p.id, "kv.json"))
+		if kerr != nil {
+			err = fmt.Errorf("open kv store: %w", kerr)
 			h.setError(p, err)
 			return err
 		}
+		p.mu.Lock()
 		p.kv = kv
+		p.mu.Unlock()
 	}
-	in, err := h.newInstance(ctx, p, wasm)
+	in, err := h.newInstance(ctx, p, &res.Manifest, kv, wasm)
 	if err != nil {
 		state := StateDisabled
 		if errors.Is(err, ErrCrashed) {
@@ -668,11 +692,16 @@ func (h *Host) info(p *plugin) Info {
 // KV returns a copy of a plugin's storage.kv value (for tests / admin tooling).
 func (h *Host) KV(id, key string) ([]byte, bool) {
 	p, err := h.get(id)
-	if err != nil || p.kv == nil {
+	if err != nil {
 		return nil, false
 	}
-	v, ok := p.kv.get(key)
-	return append([]byte(nil), v...), ok
+	p.mu.Lock()
+	kv := p.kv
+	p.mu.Unlock()
+	if kv == nil {
+		return nil, false
+	}
+	return kv.get(key)
 }
 
 func readVerifiedFile(dir, name string, want FileDigest) ([]byte, error) {

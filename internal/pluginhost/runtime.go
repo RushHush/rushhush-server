@@ -56,14 +56,16 @@ type pendingEvent struct {
 
 // instance is one running wasm module with its own wazero runtime.
 type instance struct {
-	p       *plugin
-	host    *Host
-	rt      wazero.Runtime
-	mod     api.Module
-	alloc   api.Function
-	onEvent api.Function
-	initFn  api.Function
-	timeout time.Duration
+	p          *plugin
+	pluginName string
+	kv         *kvStore // nil unless storage.kv was granted
+	host       *Host
+	rt         wazero.Runtime
+	mod        api.Module
+	alloc      api.Function
+	onEvent    api.Function
+	initFn     api.Function
+	timeout    time.Duration
 
 	baseCtx context.Context
 	cancel  context.CancelFunc
@@ -135,7 +137,30 @@ func (h *Host) compileChecked(ctx context.Context, wasm []byte, m *Manifest) (wa
 			return fail(fmt.Errorf("%w: memory %q", ErrMemoryLimit, name))
 		}
 	}
+	if err := checkCompiledABI(compiled); err != nil {
+		return fail(err)
+	}
 	return rt, compiled, nil
+}
+
+func checkCompiledABI(compiled wazero.CompiledModule) error {
+	fns := compiled.ExportedFunctions()
+	i32 := api.ValueTypeI32
+	for _, chk := range []error{
+		checkDefSignature(fns["rh_alloc"], "rh_alloc", []api.ValueType{i32}, []api.ValueType{i32}),
+		checkDefSignature(fns["rh_on_event"], "rh_on_event", []api.ValueType{i32, i32, i32}, []api.ValueType{i32}),
+		checkDefSignature(fns["rh_init"], "rh_init", nil, []api.ValueType{i32}),
+	} {
+		if chk != nil {
+			return chk
+		}
+	}
+	if fns["rh_on_event"] != nil {
+		if fns["rh_alloc"] == nil || compiled.ExportedMemories()["memory"] == nil {
+			return fmt.Errorf("%w: rh_on_event requires exported memory and rh_alloc", ErrModuleInvalid)
+		}
+	}
+	return nil
 }
 
 // classifyCompileError distinguishes "declares too much memory" from other invalid modules.
@@ -156,22 +181,28 @@ func (h *Host) classifyCompileError(ctx context.Context, wasm []byte, memPages u
 			}
 		}
 		// module definitions without exported memories
-		if strings.Contains(cause.Error(), "memory") && strings.Contains(cause.Error(), "limit") {
+		if strings.Contains(cause.Error(), "over limit of") || (strings.Contains(cause.Error(), "memory") && strings.Contains(cause.Error(), "limit")) {
 			return fmt.Errorf("%w: %v", ErrMemoryLimit, cause)
 		}
 	}
 	return fmt.Errorf("%w: %v", ErrModuleInvalid, cause)
 }
 
-func checkSignature(fn api.Function, name string, params, results []api.ValueType) error {
-	if fn == nil {
+func checkDefSignature(d api.FunctionDefinition, name string, params, results []api.ValueType) error {
+	if d == nil {
 		return nil
 	}
-	d := fn.Definition()
 	if !sameTypes(d.ParamTypes(), params) || !sameTypes(d.ResultTypes(), results) {
 		return fmt.Errorf("%w: export %s has the wrong signature", ErrModuleInvalid, name)
 	}
 	return nil
+}
+
+func checkSignature(fn api.Function, name string, params, results []api.ValueType) error {
+	if fn == nil {
+		return nil
+	}
+	return checkDefSignature(fn.Definition(), name, params, results)
 }
 
 func sameTypes(a, b []api.ValueType) bool {
@@ -187,22 +218,27 @@ func sameTypes(a, b []api.ValueType) bool {
 }
 
 // newInstance compiles, links and instantiates the plugin module and runs rh_init.
-func (h *Host) newInstance(ctx context.Context, p *plugin, wasm []byte) (*instance, error) {
-	m := &p.res.Manifest
+func (h *Host) newInstance(ctx context.Context, p *plugin, m *Manifest, kv *kvStore, wasm []byte) (*instance, error) {
 	rt, compiled, err := h.compileChecked(ctx, wasm, m)
 	if err != nil {
 		return nil, err
 	}
 	baseCtx, cancel := context.WithCancel(context.Background())
+	var instKV *kvStore
+	if m.HasPermission("storage.kv") {
+		instKV = kv
+	}
 	in := &instance{
-		p:       p,
-		host:    h,
-		rt:      rt,
-		timeout: h.opts.CallTimeout,
-		baseCtx: baseCtx,
-		cancel:  cancel,
-		queue:   make(chan pendingEvent, h.opts.QueueSize),
-		stopCh:  make(chan struct{}),
+		p:          p,
+		pluginName: m.Name,
+		kv:         instKV,
+		host:       h,
+		rt:         rt,
+		timeout:    h.opts.CallTimeout,
+		baseCtx:    baseCtx,
+		cancel:     cancel,
+		queue:      make(chan pendingEvent, h.opts.QueueSize),
+		stopCh:     make(chan struct{}),
 	}
 	fail := func(err error) (*instance, error) {
 		in.closeRuntime()
@@ -211,20 +247,25 @@ func (h *Host) newInstance(ctx context.Context, p *plugin, wasm []byte) (*instan
 	if err := in.linkHostModule(ctx, m); err != nil {
 		return fail(fmt.Errorf("%w: link host module: %v", ErrModuleInvalid, err))
 	}
-	// Instantiate under a deadline: a wasm start section is guest code too.
+	// Instantiate under invokeWithTimeout: a wasm start section is guest code too,
+	// so it gets bounded host-call budgets, a wall-clock deadline, and panic recovery.
 	initTimeout := h.opts.CallTimeout
 	if initTimeout < time.Second {
 		initTimeout = time.Second
 	}
-	ictx, icancel := context.WithTimeout(baseCtx, initTimeout)
-	defer icancel()
-	mod, err := rt.InstantiateModule(ictx, compiled, wazero.NewModuleConfig().WithName("guest").WithStartFunctions())
-	if err != nil {
-		if ictx.Err() != nil {
-			return fail(fmt.Errorf("%w: start section exceeded %v", ErrCrashed, initTimeout))
+	var mod api.Module
+	instErr := in.invokeWithTimeout(initTimeout, func(ictx context.Context) error {
+		var err error
+		mod, err = rt.InstantiateModule(ictx, compiled, wazero.NewModuleConfig().WithName("guest").WithStartFunctions())
+		return err
+	})
+	if instErr != nil {
+		if strings.Contains(instErr.Error(), "deadline") || strings.Contains(instErr.Error(), "panic:") {
+			return fail(fmt.Errorf("%w: start section: %v", ErrCrashed, instErr))
 		}
-		return fail(fmt.Errorf("%w: instantiate: %v", ErrModuleInvalid, err))
+		return fail(fmt.Errorf("%w: instantiate: %v", ErrModuleInvalid, instErr))
 	}
+	in.afterCall()
 	in.mod = mod
 	in.alloc = mod.ExportedFunction("rh_alloc")
 	in.onEvent = mod.ExportedFunction("rh_on_event")
@@ -311,8 +352,8 @@ func (in *instance) afterCall() {
 	out := append([]outgoingMessage(nil), in.outbox...)
 	in.outbox = in.outbox[:0]
 	in.callMu.Unlock()
-	if in.p.kv != nil {
-		if err := in.p.kv.flush(); err != nil {
+	if in.kv != nil {
+		if err := in.kv.flush(); err != nil {
 			in.host.logf("[plugin:%s] kv flush failed: %v", in.p.id, err)
 		}
 	}
@@ -325,7 +366,7 @@ func (in *instance) afterCall() {
 	}
 	for _, msg := range out {
 		ctx, cancel := context.WithTimeout(in.baseCtx, 5*time.Second)
-		err := safeSend(ctx, msgr, in.p.id, in.p.res.Manifest.Name, msg)
+		err := safeSend(ctx, msgr, in.p.id, in.pluginName, msg)
 		cancel()
 		if err != nil {
 			in.host.logf("[plugin:%s] message_send to %s failed: %v", in.p.id, msg.channelID, err)
@@ -416,8 +457,8 @@ func (in *instance) closeRuntime() {
 func (in *instance) shutdown() {
 	in.closeRuntime()
 	in.wg.Wait()
-	if in.p.kv != nil {
-		_ = in.p.kv.flush()
+	if in.kv != nil {
+		_ = in.kv.flush()
 	}
 }
 
@@ -463,11 +504,14 @@ func (in *instance) hostLog(_ context.Context, m api.Module, level, ptr, n uint3
 }
 
 func (in *instance) hostKVGet(_ context.Context, m api.Module, kptr, klen, vptr, vcap uint32) int32 {
+	if in.kv == nil {
+		return -2
+	}
 	key, ok := readGuest(m, kptr, klen, kvMaxKeyBytes)
 	if !ok || len(key) == 0 {
 		return -2
 	}
-	v, found := in.p.kv.get(string(key))
+	v, found := in.kv.get(string(key))
 	if !found {
 		return -1
 	}
@@ -480,6 +524,9 @@ func (in *instance) hostKVGet(_ context.Context, m api.Module, kptr, klen, vptr,
 }
 
 func (in *instance) hostKVSet(_ context.Context, m api.Module, kptr, klen, vptr, vlen uint32) int32 {
+	if in.kv == nil {
+		return -2
+	}
 	key, ok := readGuest(m, kptr, klen, kvMaxKeyBytes)
 	if !ok || len(key) == 0 {
 		return -2
@@ -491,18 +538,21 @@ func (in *instance) hostKVSet(_ context.Context, m api.Module, kptr, klen, vptr,
 	if !ok {
 		return -2
 	}
-	if err := in.p.kv.set(string(key), val); err != nil {
+	if err := in.kv.set(string(key), val); err != nil {
 		return -3
 	}
 	return 0
 }
 
 func (in *instance) hostKVDelete(_ context.Context, m api.Module, kptr, klen uint32) int32 {
+	if in.kv == nil {
+		return -2
+	}
 	key, ok := readGuest(m, kptr, klen, kvMaxKeyBytes)
 	if !ok || len(key) == 0 {
 		return -2
 	}
-	if !in.p.kv.delete(string(key)) {
+	if !in.kv.delete(string(key)) {
 		return -1
 	}
 	return 0

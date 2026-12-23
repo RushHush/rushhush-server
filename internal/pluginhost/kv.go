@@ -52,7 +52,10 @@ func (kv *kvStore) get(k string) ([]byte, bool) {
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 	v, ok := kv.data[k]
-	return v, ok
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), v...), true
 }
 
 func (kv *kvStore) set(k string, v []byte) error {

@@ -16,6 +16,7 @@ import (
 	"github.com/rushhush/rushhush-server/internal/config"
 	"github.com/rushhush/rushhush-server/internal/logbuf"
 	"github.com/rushhush/rushhush-server/internal/mesh"
+	"github.com/rushhush/rushhush-server/internal/pluginhost"
 	"github.com/rushhush/rushhush-server/internal/protocol"
 	"github.com/rushhush/rushhush-server/internal/store"
 	"github.com/rushhush/rushhush-server/internal/supervisor"
@@ -169,5 +170,29 @@ func TestInitWasmPluginHostEndToEndHooks(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(cfg.Server.DataDir, "plugins")); err != nil {
 		t.Fatalf("expected plugins dir to exist: %v", err)
+	}
+}
+
+func TestDefaultConfigNeverTrustsSpecTestKey(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.DataDir = t.TempDir()
+	cfg.Auth.JWTSecret = "test-jwt-secret-key-0123456789abcdef"
+	cfg.EasyTier.ServerID = "stest1234567"
+	cfg.WasmPlugins.Enabled = true
+	cfg.WasmPlugins.DevMode = false
+
+	srv, _, _ := newWiringTestServer(t, cfg)
+	host, err := initWasmPluginHost(context.Background(), cfg, srv)
+	if err != nil {
+		t.Fatalf("initWasmPluginHost: %v", err)
+	}
+	defer host.Close(context.Background())
+
+	sample, err := os.ReadFile(filepath.Join("..", "..", "internal", "pluginhost", "testdata", "plugin-v2", "community.room-bot-0.1.0.rhplugin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Install(context.Background(), sample); pluginhost.CodeOf(err) != pluginhost.CodeSignatureUntrusted {
+		t.Fatalf("default config must NOT trust spec test key; got %v", err)
 	}
 }

@@ -135,6 +135,9 @@ func VerifyPackage(r io.ReaderAt, size int64, opts VerifyOptions) (*Result, erro
 
 func verifyArchive(r io.ReaderAt, size int64, opts VerifyOptions) (*Result, *pkgSource, error) {
 	// #1/#2: whole-file limits and registry digest, before any parsing.
+	if size < 0 {
+		return nil, nil, newErr(CodePackageInvalid, "negative package size %d", size)
+	}
 	if size > maxPackageBytes {
 		return nil, nil, newErr(CodePackageTooLarge, "package is %d bytes (limit 128 MiB)", size)
 	}
@@ -205,8 +208,11 @@ func openZipSource(r io.ReaderAt, size int64) (*pkgSource, error) {
 		if count > maxEntries {
 			return nil, newErr(CodePackageTooLarge, "more than %d file entries", maxEntries)
 		}
+		if f.UncompressedSize64 > maxUncompressedBytes {
+			return nil, newErr(CodePackageTooLarge, "uncompressed size limit exceeded at %q", name)
+		}
 		total += f.UncompressedSize64
-		if f.UncompressedSize64 > maxUncompressedBytes || total > maxUncompressedBytes {
+		if total > maxUncompressedBytes {
 			return nil, newErr(CodePackageTooLarge, "uncompressed size limit exceeded at %q", name)
 		}
 		if f.UncompressedSize64 >= ratioFloor && (f.CompressedSize64 == 0 || f.UncompressedSize64/f.CompressedSize64 > maxRatio ||
@@ -300,7 +306,7 @@ func openDirSource(dir string) (*pkgSource, error) {
 
 func readSmallJSON(src *pkgSource, name, code string) (any, error) {
 	e := src.files[name]
-	if e.size > maxJSONBytes {
+	if e.size < 0 || e.size > maxJSONBytes {
 		return nil, newErr(code, "%s larger than 1 MiB", name)
 	}
 	rc, err := e.open()
@@ -308,12 +314,12 @@ func readSmallJSON(src *pkgSource, name, code string) (any, error) {
 		return nil, newErr(code, "open %s: %v", name, err)
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, maxJSONBytes+1))
+	data, err := io.ReadAll(io.LimitReader(rc, e.size+1))
 	if err != nil {
 		return nil, newErr(code, "read %s: %v", name, err)
 	}
-	if int64(len(data)) > e.size || len(data) > maxJSONBytes {
-		return nil, newErr(code, "%s larger than declared", name)
+	if int64(len(data)) != e.size || len(data) > maxJSONBytes {
+		return nil, newErr(code, "%s size differs from archive header", name)
 	}
 	v, err := parseStrictJSON(data)
 	if err != nil {
@@ -538,17 +544,26 @@ func verifySource(src *pkgSource, opts VerifyOptions) (*Result, error) {
 }
 
 func checkDigest(e *pkgEntry, want FileDigest) error {
+	// Spec §2.3: abort streaming reads if actual bytes exceed either the central
+	// directory size or hashes.json's declared size (prevents zip-bomb bypasses).
+	limit := want.Size
+	if e.size < limit {
+		limit = e.size
+	}
+	if limit < 0 || e.size != want.Size {
+		return newErr(CodeHashMismatch, "%s", e.name)
+	}
 	rc, err := e.open()
 	if err != nil {
 		return newErr(CodeHashMismatch, "open %s: %v", e.name, err)
 	}
 	defer rc.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(rc, want.Size+1))
+	n, err := io.Copy(h, io.LimitReader(rc, limit+1))
 	if err != nil {
 		return newErr(CodeHashMismatch, "read %s: %v", e.name, err)
 	}
-	if n != want.Size || hex.EncodeToString(h.Sum(nil)) != want.SHA256 {
+	if n != want.Size || n != e.size || hex.EncodeToString(h.Sum(nil)) != want.SHA256 {
 		return newErr(CodeHashMismatch, "%s", e.name)
 	}
 	return nil
@@ -605,6 +620,18 @@ func extractSource(src *pkgSource, digests map[string]FileDigest, dest string) e
 }
 
 func extractOne(e *pkgEntry, digests map[string]FileDigest, target string) error {
+	limit := e.size
+	want, hashed := digests[e.name]
+	if hashed {
+		if want.Size < limit {
+			limit = want.Size
+		}
+	} else if limit > maxJSONBytes {
+		return newErr(CodePackageTooLarge, "%s exceeds metadata size limit", e.name)
+	}
+	if limit < 0 {
+		return newErr(CodeHashMismatch, "%s has negative size", e.name)
+	}
 	rc, err := e.open()
 	if err != nil {
 		return err
@@ -613,11 +640,6 @@ func extractOne(e *pkgEntry, digests map[string]FileDigest, target string) error
 	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
-	}
-	limit := e.size
-	want, hashed := digests[e.name]
-	if hashed {
-		limit = want.Size
 	}
 	h := sha256.New()
 	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(rc, limit+1))
@@ -628,7 +650,7 @@ func extractOne(e *pkgEntry, digests map[string]FileDigest, target string) error
 	if closeErr != nil {
 		return closeErr
 	}
-	if n > limit || (hashed && (n != want.Size || hex.EncodeToString(h.Sum(nil)) != want.SHA256)) {
+	if n != e.size || (hashed && (n != want.Size || hex.EncodeToString(h.Sum(nil)) != want.SHA256)) {
 		return newErr(CodeHashMismatch, "%s changed during extraction", e.name)
 	}
 	return nil

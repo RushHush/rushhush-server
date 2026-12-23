@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"math/big"
 	"testing"
 )
@@ -169,6 +170,45 @@ func TestParseTrustedKey(t *testing.T) {
 		if _, _, err := ParseTrustedKey(s); err == nil {
 			t.Errorf("ParseTrustedKey(%q) accepted", s)
 		}
+	}
+}
+
+func TestVerifierNegativeAndLyingSize(t *testing.T) {
+	if _, err := VerifyPackage(bytes.NewReader(nil), -1, VerifyOptions{}); CodeOf(err) != CodePackageInvalid {
+		t.Fatalf("negative size: %v", err)
+	}
+	// Spec §2.3: central directory size must match hashes.json size (cannot claim tiny
+	// central directory size to bypass zip-bomb limits while hashes.json declares more).
+	src := &pkgSource{
+		files: map[string]*pkgEntry{
+			"manifest.json": {name: "manifest.json", size: 2, open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte("{}"))), nil }},
+		},
+	}
+	e := &pkgEntry{
+		name: "plugin.wasm",
+		size: 4, // central directory claims 4 bytes
+		open: func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("A"), 1024))), nil
+		},
+	}
+	if err := checkDigest(e, FileDigest{SHA256: "0000000000000000000000000000000000000000000000000000000000000000", Size: 1024}); CodeOf(err) != CodeHashMismatch {
+		t.Fatalf("lying central dir size: %v", err)
+	}
+	// Also test readSmallJSON rejects entry whose actual stream exceeds header size.
+	src.files["manifest.json"] = &pkgEntry{
+		name: "manifest.json",
+		size: 2,
+		open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte(`{"a":1}`))), nil },
+	}
+	if _, err := readSmallJSON(src, "manifest.json", CodeManifestInvalid); CodeOf(err) != CodeManifestInvalid {
+		t.Fatalf("lying json size: %v", err)
+	}
+}
+
+func TestDefaultOptionsNeverTrustTestKey(t *testing.T) {
+	ref := readFixture(t, "community.room-bot-0.1.0.rhplugin")
+	if _, err := VerifyPackageBytes(ref, VerifyOptions{Host: HostServer, HostVersion: "0.2.0"}); CodeOf(err) != CodeSignatureUntrusted {
+		t.Fatalf("default VerifyOptions must NOT trust spec test key, got %v", err)
 	}
 }
 

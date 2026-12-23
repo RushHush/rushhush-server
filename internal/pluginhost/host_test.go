@@ -325,6 +325,25 @@ func TestHostImportPolicy(t *testing.T) {
 	if _, err := th.Install(ctx, th.pkg(t, "test.junk", "1.0.0", "../../testdata/plugin-v2/test-key.json", nil, true)); !errors.Is(err, ErrModuleInvalid) {
 		t.Fatalf("junk module: %v", err)
 	}
+	// bad ABI export signature rejected at Install pre-flight (no files left behind):
+	// minimal wasm exporting rh_on_event() -> () (wrong signature)
+	badABI := []byte{
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+		0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type 0: () -> ()
+		0x03, 0x02, 0x01, 0x00, // func 0: type 0
+		0x07, 0x0f, 0x01, 0x0b, 'r', 'h', '_', 'o', 'n', '_', 'e', 'v', 'e', 'n', 't', 0x00, 0x00,
+		0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // code: end
+	}
+	badPkg := signedPackage(t, th.priv, map[string][]byte{
+		"manifest.json": wasmManifest("test.badabi", "1.0.0", nil, nil),
+		"plugin.wasm":   badABI,
+	}, true)
+	if _, err := th.Install(ctx, badPkg); !errors.Is(err, ErrModuleInvalid) {
+		t.Fatalf("bad ABI module: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(th.dir, "test.badabi", "1.0.0")); !os.IsNotExist(err) {
+		t.Fatal("bad ABI module left files on disk")
+	}
 	if len(th.List()) != 0 {
 		t.Fatalf("rejected plugins listed: %+v", th.List())
 	}
@@ -513,6 +532,13 @@ func TestHostUpgradeUnloadUninstall(t *testing.T) {
 	if i, err := th.Get("test.events"); err != nil || i.State != StateEnabled {
 		t.Fatalf("after reload: %+v %v", i, err)
 	}
+	// calling LoadInstalled a second time is idempotent and leaves running plugins alone
+	if err := th.LoadInstalled(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if i, err := th.Get("test.events"); err != nil || i.State != StateEnabled {
+		t.Fatalf("after second LoadInstalled: %+v %v", i, err)
+	}
 	if err := th.Uninstall(ctx, "test.events"); err != nil {
 		t.Fatal(err)
 	}
@@ -548,6 +574,7 @@ func TestHostConcurrentLifecycle(t *testing.T) {
 			default:
 				th.OnMessageCreated(MessageEvent{ChannelID: "c", Content: "x"})
 				_ = th.List()
+				_, _ = th.KV("test.a", "last")
 			}
 		}
 	}()

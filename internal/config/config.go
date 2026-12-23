@@ -24,6 +24,7 @@ type Config struct {
 	SFU      SFUConfig      `json:"sfu" yaml:"sfu"`
 	EasyTier EasyTierConfig `json:"easytier" yaml:"easytier"`
 	GameLAN  GameLANConfig  `json:"game_lan" yaml:"game_lan"`
+	Plugins  PluginsConfig  `json:"plugins" yaml:"plugins"`
 	Storage  StorageConfig  `json:"storage" yaml:"storage"`
 	Logging  LoggingConfig  `json:"logging" yaml:"logging"`
 }
@@ -197,6 +198,11 @@ func Default() Config {
 			LatencyFirst:     true,
 			SubnetProxies:    []string{},
 		},
+		Plugins: PluginsConfig{
+			RegistryURL:           DefaultPluginRegistryURL,
+			TrustedPublicKeys:     []string{},
+			AllowOfficialFallback: false,
+		},
 		Storage: StorageConfig{
 			Driver:                "local",
 			DirectUpload:          true,
@@ -300,6 +306,11 @@ func LoadOrInit(path string) (Config, Secrets, error) {
 	if cfg.Voice.DefaultP2PMaxPeers < 2 {
 		cfg.Voice.DefaultP2PMaxPeers = 6
 	}
+	plugins, err := cfg.Plugins.Normalize()
+	if err != nil {
+		return cfg, sec, fmt.Errorf("config %s: plugins: %w", path, err)
+	}
+	cfg.Plugins = plugins
 	applyStorageEnvOverrides(&cfg.Storage)
 	return cfg, sec, nil
 }

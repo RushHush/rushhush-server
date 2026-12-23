@@ -188,6 +188,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	if err := s.ensureColumn("server_settings", "storage_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn("server_settings", "plugins_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
+		return err
+	}
 	if err := s.ensureColumn("attachments", "storage_backend", "TEXT NOT NULL DEFAULT 'local'"); err != nil {
 		return err
 	}
@@ -341,6 +344,34 @@ func (s *Store) UpdateStorageSettingsJSON(raw string) error {
 		raw = "{}"
 	}
 	_, err := s.db.Exec(`UPDATE server_settings SET storage_json = ? WHERE id = 1`, raw)
+	return err
+}
+
+// GetPluginOverrides returns runtime plugin registry overrides persisted in
+// server_settings.plugins_json. Unset fields stay nil (use config.yaml).
+func (s *Store) GetPluginOverrides() (config.PluginOverrides, error) {
+	var raw string
+	var ov config.PluginOverrides
+	if err := s.db.QueryRow(`SELECT plugins_json FROM server_settings WHERE id = 1`).Scan(&raw); err != nil {
+		return ov, err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return ov, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &ov); err != nil {
+		// Corrupt value: behave as "no override" rather than failing requests.
+		return config.PluginOverrides{}, nil
+	}
+	return ov, nil
+}
+
+// UpdatePluginOverrides persists runtime plugin registry overrides.
+func (s *Store) UpdatePluginOverrides(ov config.PluginOverrides) error {
+	raw, err := json.Marshal(ov)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE server_settings SET plugins_json = ? WHERE id = 1`, string(raw))
 	return err
 }
 

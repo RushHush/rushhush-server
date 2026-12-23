@@ -53,6 +53,7 @@ rushhush-server backup     # 备份 SQLite 数据库与运行配置
 
 - 配置模板与部署指南详见 [`rushhush-docs/deploy/`](https://github.com/RushHush/rushhush-docs/tree/main/deploy)。
 - **对象存储配置**：既可通过 `config.yaml` 启动配置，也可登录 Web `/admin` → **「文件与对象存储」** 在线配置 `local` / `aliyun_oss` / `s3`、执行连通性测试（`write / stat / presign / delete`）并热切换生效。若通过环境变量指定存储配置，后台会自动进入只读锁定态。
+- **插件库（Plugin Registry）**：`config.yaml` 的 `plugins:` 区块可配置 `registry_url`（默认官方库 `https://rushhush.github.io/rushhush-plugins/index.json`，留空即官方库）、`trusted_public_keys`（自定义库的 Ed25519 公钥，标准 Base64 32 字节，或 `sha256:<hex>=<base64>`）与 `allow_official_fallback`（默认 `false`）；缺省该区块的旧配置文件保持兼容。管理员可通过 `PATCH /api/v1/admin/settings` 的 `pluginRegistryUrl` / `pluginTrustedKeys` 运行期覆盖（持久化于 SQLite，优先级高于 `config.yaml`，无需重启；传空字符串恢复官方库）。URL 必须为 `https://`，`http://` 仅允许 `localhost` / 私有局域网 IP。生效值通过 `GET /api/v1/server/info` 下发给客户端。
 
 ## 本地开发、测试与构建
 

@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
+	"github.com/rushhush/rushhush-server/internal/protocol"
 )
 
-// Config configures the embedded pure-Go Pion WebRTC audio SFU.
+// Config configures the embedded pure-Go Pion WebRTC SFU.
 type Config struct {
 	UDPPort     int
 	PublicIP    string
@@ -35,7 +37,85 @@ type SendFunc func(userID, eventType string, payload any)
 // BroadcastRoomFunc broadcasts a signaling event to all members of a voice room.
 type BroadcastRoomFunc func(channelID, eventType string, payload any)
 
-// SFU is an embedded pure-Go Opus audio selective forwarding unit powered by Pion WebRTC.
+// StreamKind identifies a logical media stream (audio | screen_video | screen_audio).
+type StreamKind = protocol.StreamKind
+
+// Stream kinds forwarded by the SFU.
+const (
+	StreamKindAudio       = protocol.StreamKindAudio
+	StreamKindScreenVideo = protocol.StreamKindScreenVideo
+	StreamKindScreenAudio = protocol.StreamKindScreenAudio
+)
+
+// TrackKey identifies one forwarded track: a source user's stream of a given kind.
+type TrackKey struct {
+	SourceUserID string
+	StreamKind   StreamKind
+}
+
+// TrackID is the track id subscribers see for this key. The legacy microphone
+// track keeps its historical "audio-<userId>" id.
+func (k TrackKey) TrackID() string {
+	return string(k.StreamKind) + "-" + k.SourceUserID
+}
+
+// StreamID is the msid stream id subscribers see for this key. The legacy
+// microphone track keeps stream id == source userId (clients map audio to the
+// user by stream id); screen_video and screen_audio share "screen-<userId>" so
+// they can be played in sync and are never mixed into the user's voice.
+func (k TrackKey) StreamID() string {
+	if k.StreamKind.IsScreen() {
+		return "screen-" + k.SourceUserID
+	}
+	return k.SourceUserID
+}
+
+// InferStreamKind maps an incoming remote track to a StreamKind:
+//   - any video track is screen_video (the only video kind supported);
+//   - an audio track whose track id or msid stream id contains "screen"
+//     (e.g. track "screen_audio", stream "screen-<userId>") is screen_audio;
+//   - every other audio track is the legacy microphone stream "audio".
+func InferStreamKind(codecType webrtc.RTPCodecType, trackID, streamID string) StreamKind {
+	if codecType == webrtc.RTPCodecTypeVideo {
+		return StreamKindScreenVideo
+	}
+	if hasScreenToken(trackID) || hasScreenToken(streamID) {
+		return StreamKindScreenAudio
+	}
+	return StreamKindAudio
+}
+
+func hasScreenToken(id string) bool {
+	return strings.Contains(strings.ToLower(id), "screen")
+}
+
+// PeerOptions tunes a subscriber PeerConnection.
+type PeerOptions struct {
+	// ReceiveScreen opts the peer into receiving other members' screen_video and
+	// screen_audio tracks. Legacy audio-only clients leave it false so the
+	// server never adds video or extra audio m-lines to their SDP.
+	ReceiveScreen bool
+}
+
+// StreamEvent reports a screen stream starting (first RTP received) or ending
+// (remote track ended, peer closed/removed). It is never emitted for the
+// implicit legacy "audio" stream.
+type StreamEvent struct {
+	ChannelID  string
+	UserID     string
+	StreamKind StreamKind
+	Active     bool
+	Codec      string // negotiated MIME type, e.g. "video/VP8"
+}
+
+// StreamHandler receives StreamEvents. It is invoked without any SFU lock held.
+type StreamHandler func(StreamEvent)
+
+// SFU is an embedded pure-Go selective forwarding unit powered by Pion WebRTC.
+// It forwards the legacy Opus microphone track of every member plus optional
+// screen_video / screen_audio tracks, keyed by (sourceUserID, StreamKind).
+//
+// Lock ordering: SFU.mu is always acquired before sfuPeer.mu, never the reverse.
 type SFU struct {
 	cfg           Config
 	api           *webrtc.API
@@ -43,6 +123,7 @@ type SFU struct {
 	iceServers    []webrtc.ICEServer
 	sendToUser    SendFunc
 	broadcastRoom BroadcastRoomFunc
+	streamHandler atomic.Pointer[StreamHandler]
 
 	mu         sync.RWMutex
 	rooms      map[string]*sfuRoom
@@ -57,9 +138,29 @@ type sfuRoom struct {
 	lastSpeakers string
 }
 
+// publishedTrack is a screen stream received from a source peer.
+type publishedTrack struct {
+	key    TrackKey
+	src    *sfuPeer
+	codec  webrtc.RTPCodecCapability
+	ssrc   webrtc.SSRC
+	active atomic.Bool // false after media.unpublish or once the remote track ended
+
+	lastKeyframeReqMs atomic.Int64
+}
+
+// peerSender is a track the SFU forwards TO a peer.
 type peerSender struct {
+	key    TrackKey
 	track  *webrtc.TrackLocalStaticRTP
 	sender *webrtc.RTPSender
+	pub    *publishedTrack // nil for the eagerly created legacy audio track
+}
+
+type senderSpec struct {
+	key   TrackKey
+	codec webrtc.RTPCodecCapability
+	pub   *publishedTrack
 }
 
 type sfuPeer struct {
@@ -68,22 +169,37 @@ type sfuPeer struct {
 	pc        *webrtc.PeerConnection
 
 	mu                 sync.Mutex
-	localTracks        map[string]*peerSender // keyed by source userID
-	forwardedOnce      map[string]bool        // keyed by dst userID
-	writeErrLogged     map[string]bool        // keyed by dst userID
+	localTracks        map[TrackKey]*peerSender       // tracks forwarded to this peer
+	published          map[StreamKind]*publishedTrack // screen streams published by this peer
+	forwardedOnce      map[string]bool                // keyed by dst userID + "/" + kind
+	writeErrLogged     map[string]bool                // keyed by dst userID + "/" + kind
 	pendingCandidates  []webrtc.ICECandidateInit
 	remoteDescSet      bool
 	renegotiatePending bool
+	remoteFingerprint  string
+	remoteICEUfrag     string
 
 	connected       atomic.Bool
 	serverMuted     atomic.Bool
+	receiveScreen   atomic.Bool
 	speakingUntilMs atomic.Int64
 	closed          atomic.Bool
 }
 
-const opusClockRate = 48000
+const (
+	opusClockRate         = 48000
+	keyframeMinIntervalMs = 500
+)
 
-// New creates a new embedded Pion WebRTC audio SFU instance.
+func opusCapability() webrtc.RTPCodecCapability {
+	return webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusClockRate, Channels: 2}
+}
+
+func legacyAudioSpec(sourceUserID string) senderSpec {
+	return senderSpec{key: TrackKey{SourceUserID: sourceUserID, StreamKind: StreamKindAudio}, codec: opusCapability()}
+}
+
+// New creates a new embedded Pion WebRTC SFU instance.
 func New(cfg Config, sendToUser SendFunc, broadcastRoom BroadcastRoomFunc) (*SFU, error) {
 	me := &webrtc.MediaEngine{}
 	if err := me.RegisterCodec(webrtc.RTPCodecParameters{
@@ -96,6 +212,33 @@ func New(cfg Config, sendToUser SendFunc, broadcastRoom BroadcastRoomFunc) (*SFU
 		PayloadType: 111,
 	}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, fmt.Errorf("register opus codec: %w", err)
+	}
+	// Video codecs are only negotiated when a client offers video (screen_video
+	// publishers) or opted into receiving screen tracks; audio-only SDP is unchanged.
+	videoFeedback := []webrtc.RTCPFeedback{
+		{Type: "goog-remb"},
+		{Type: "ccm", Parameter: "fir"},
+		{Type: "nack"},
+		{Type: "nack", Parameter: "pli"},
+	}
+	for _, codec := range []webrtc.RTPCodecParameters{
+		{
+			RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000, RTCPFeedback: videoFeedback},
+			PayloadType:        96,
+		},
+		{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:     webrtc.MimeTypeH264,
+				ClockRate:    90000,
+				SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+				RTCPFeedback: videoFeedback,
+			},
+			PayloadType: 102,
+		},
+	} {
+		if err := me.RegisterCodec(codec, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, fmt.Errorf("register %s codec: %w", codec.MimeType, err)
+		}
 	}
 	if err := me.RegisterHeaderExtension(
 		webrtc.RTPHeaderExtensionCapability{URI: "urn:ietf:params:rtp-hdrext:ssrc-audio-level"},
@@ -148,6 +291,22 @@ func New(cfg Config, sendToUser SendFunc, broadcastRoom BroadcastRoomFunc) (*SFU
 	return s, nil
 }
 
+// SetStreamHandler registers a callback for screen stream start/end events.
+// Passing nil removes the handler.
+func (s *SFU) SetStreamHandler(fn StreamHandler) {
+	if fn == nil {
+		s.streamHandler.Store(nil)
+		return
+	}
+	s.streamHandler.Store(&fn)
+}
+
+func (s *SFU) emitStream(ev StreamEvent) {
+	if h := s.streamHandler.Load(); h != nil {
+		(*h)(ev)
+	}
+}
+
 // ClientICEServers returns STUN/ICE servers to hand to joining clients.
 func (s *SFU) ClientICEServers() []ICEServer {
 	if len(s.cfg.STUNServers) == 0 {
@@ -191,8 +350,21 @@ func (s *SFU) RoomPeerCount(channelID string) int {
 	return 0
 }
 
-// HandleOffer handles a client's initial (or ICE-restart) SDP offer over WebSocket.
+// HandleOffer handles a legacy audio-only client's SDP offer (no screen tracks
+// are ever offered to it). See HandleOfferWithOptions.
 func (s *SFU) HandleOffer(channelID, userID, sdp string) error {
+	return s.HandleOfferWithOptions(channelID, userID, sdp, PeerOptions{})
+}
+
+// HandleOfferWithOptions handles a client's SDP offer over WebSocket.
+//
+// An offer from a brand-new PeerConnection (or an ICE restart) replaces the
+// user's existing peer, exactly like the legacy behaviour. An offer carrying
+// the same DTLS fingerprint and ICE ufrag as the current remote description is
+// an in-place renegotiation of the existing PeerConnection (e.g. a client
+// adding or removing screen-share tracks mid-call) and is answered without
+// tearing the session down.
+func (s *SFU) HandleOfferWithOptions(channelID, userID, sdp string, opts PeerOptions) error {
 	if channelID == "" || userID == "" || sdp == "" {
 		return fmt.Errorf("missing channelId, userId, or sdp")
 	}
@@ -207,6 +379,9 @@ func (s *SFU) HandleOffer(channelID, userID, sdp string) error {
 	s.mu.Unlock()
 
 	if existing != nil && !existing.closed.Load() {
+		if existing.matchesRemoteSession(sdp) {
+			return s.handleInPlaceOffer(existing, sdp, opts)
+		}
 		log.Printf("[sfu] replacing existing peer user=%s room=%s on new offer", userID, channelID)
 		s.removePeerInternal(channelID, userID, existing)
 	}
@@ -220,10 +395,12 @@ func (s *SFU) HandleOffer(channelID, userID, sdp string) error {
 		userID:         userID,
 		channelID:      channelID,
 		pc:             pc,
-		localTracks:    make(map[string]*peerSender),
+		localTracks:    make(map[TrackKey]*peerSender),
+		published:      make(map[StreamKind]*publishedTrack),
 		forwardedOnce:  make(map[string]bool),
 		writeErrLogged: make(map[string]bool),
 	}
+	peer.receiveScreen.Store(opts.ReceiveScreen)
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil || peer.closed.Load() {
@@ -240,24 +417,23 @@ func (s *SFU) HandleOffer(channelID, userID, sdp string) error {
 		switch state {
 		case webrtc.PeerConnectionStateConnected:
 			peer.connected.Store(true)
+			// Never renegotiate synchronously inside a Pion callback.
 			go s.onPeerConnected(peer)
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 			if !peer.closed.Load() {
 				log.Printf("[sfu] peer %s in %s state=%s, cleaning up", userID, channelID, state)
-				s.RemovePeerIfSame(channelID, userID, peer)
+				go s.RemovePeerIfSame(channelID, userID, peer)
 			}
 		}
 	})
 
 	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		if remote.Kind() != webrtc.RTPCodecTypeAudio {
-			return
-		}
-		log.Printf("[sfu] track received user=%s room=%s codec=%s", userID, channelID, remote.Codec().MimeType)
+		log.Printf("[sfu] track received user=%s room=%s kind=%s codec=%s id=%s stream=%s",
+			userID, channelID, remote.Kind(), remote.Codec().MimeType, remote.ID(), remote.StreamID())
 		s.fanOutTrack(peer, remote)
 	})
 
-	// Register peer in room and attach tracks from already-connected peers.
+	// Register peer in room.
 	s.mu.Lock()
 	if room = s.rooms[channelID]; room == nil {
 		room = &sfuRoom{id: channelID, peers: make(map[string]*sfuPeer)}
@@ -265,12 +441,6 @@ func (s *SFU) HandleOffer(channelID, userID, sdp string) error {
 	}
 	old := room.peers[userID]
 	room.peers[userID] = peer
-	existingIDs := make([]string, 0, len(room.peers))
-	for otherID, other := range room.peers {
-		if otherID != userID && !other.closed.Load() {
-			existingIDs = append(existingIDs, otherID)
-		}
-	}
 	s.mu.Unlock()
 
 	if old != nil && old != peer {
@@ -279,22 +449,14 @@ func (s *SFU) HandleOffer(channelID, userID, sdp string) error {
 	}
 
 	// Answer the initial offer first so the client's transceiver is established,
-	// then attach existing peers' tracks and renegotiate.
+	// then attach existing peers' tracks and renegotiate (deferred until connected).
 	if err := s.answerPeer(peer, sdp); err != nil {
 		s.RemovePeerIfSame(channelID, userID, peer)
 		return err
 	}
 
-	if len(existingIDs) > 0 {
-		added := false
-		for _, otherID := range existingIDs {
-			if s.addSenderTrack(peer, otherID) {
-				added = true
-			}
-		}
-		if added {
-			s.renegotiate(peer)
-		}
+	if s.addSenderTracks(peer, s.collectSpecs(peer, true)) {
+		s.renegotiate(peer)
 	}
 	return nil
 }
@@ -310,6 +472,7 @@ func (s *SFU) answerPeer(peer *sfuPeer, sdp string) error {
 		return fmt.Errorf("set remote offer: %w", err)
 	}
 	peer.remoteDescSet = true
+	peer.remoteFingerprint, peer.remoteICEUfrag = sdpSessionIdentity(sdp)
 	s.flushCandidatesLocked(peer)
 
 	answer, err := peer.pc.CreateAnswer(nil)
@@ -324,6 +487,83 @@ func (s *SFU) answerPeer(peer *sfuPeer, sdp string) error {
 		"sdp":       answer.SDP,
 	})
 	return nil
+}
+
+// handleInPlaceOffer applies a client-initiated renegotiation on an existing
+// PeerConnection. On glare the server is the polite peer: it rolls back its own
+// pending offer, answers the client, and re-offers afterwards.
+func (s *SFU) handleInPlaceOffer(peer *sfuPeer, sdp string, opts PeerOptions) error {
+	peer.mu.Lock()
+	if peer.pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
+		if err := peer.pc.SetLocalDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeRollback}); err != nil {
+			peer.mu.Unlock()
+			return fmt.Errorf("rollback local offer: %w", err)
+		}
+		peer.renegotiatePending = true
+	}
+	if err := peer.pc.SetRemoteDescription(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeOffer,
+		SDP:  sdp,
+	}); err != nil {
+		peer.mu.Unlock()
+		return fmt.Errorf("set remote renegotiation offer: %w", err)
+	}
+	s.flushCandidatesLocked(peer)
+	answer, err := peer.pc.CreateAnswer(nil)
+	if err != nil {
+		peer.mu.Unlock()
+		return fmt.Errorf("create renegotiation answer: %w", err)
+	}
+	if err := peer.pc.SetLocalDescription(answer); err != nil {
+		peer.mu.Unlock()
+		return fmt.Errorf("set local renegotiation answer: %w", err)
+	}
+	needReneg := peer.renegotiatePending
+	peer.renegotiatePending = false
+	peer.mu.Unlock()
+
+	log.Printf("[sfu] in-place renegotiation answered user=%s room=%s", peer.userID, peer.channelID)
+	s.sendToUser(peer.userID, "sfu.answer", map[string]any{
+		"channelId": peer.channelID,
+		"sdp":       answer.SDP,
+	})
+
+	if s.setReceiveScreen(peer, opts.ReceiveScreen) {
+		needReneg = true
+	}
+	if needReneg {
+		s.renegotiate(peer)
+	}
+	return nil
+}
+
+func (p *sfuPeer) matchesRemoteSession(sdp string) bool {
+	fp, ufrag := sdpSessionIdentity(sdp)
+	if fp == "" || ufrag == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.remoteDescSet && fp == p.remoteFingerprint && ufrag == p.remoteICEUfrag
+}
+
+// sdpSessionIdentity extracts the first DTLS fingerprint and ICE ufrag of an
+// SDP. A renegotiation from the same PeerConnection (without ICE restart)
+// keeps both; a new PeerConnection always has a new certificate.
+func sdpSessionIdentity(sdp string) (fingerprint, ufrag string) {
+	for _, line := range strings.Split(sdp, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case fingerprint == "" && strings.HasPrefix(line, "a=fingerprint:"):
+			fingerprint = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "a=fingerprint:")))
+		case ufrag == "" && strings.HasPrefix(line, "a=ice-ufrag:"):
+			ufrag = strings.TrimSpace(strings.TrimPrefix(line, "a=ice-ufrag:"))
+		}
+		if fingerprint != "" && ufrag != "" {
+			break
+		}
+	}
+	return fingerprint, ufrag
 }
 
 // HandleAnswer applies a client's SDP answer in response to a server renegotiation offer.
@@ -344,9 +584,19 @@ func (s *SFU) HandleAnswer(channelID, userID, sdp string) error {
 	s.flushCandidatesLocked(peer)
 	needReneg := peer.renegotiatePending
 	peer.renegotiatePending = false
+	var videoPubs []*publishedTrack
+	for _, ps := range peer.localTracks {
+		if ps.pub != nil && ps.key.StreamKind == StreamKindScreenVideo {
+			videoPubs = append(videoPubs, ps.pub)
+		}
+	}
 	peer.mu.Unlock()
 	log.Printf("[sfu] renegotiate answer applied user=%s room=%s", userID, channelID)
 
+	// A subscriber that just (re)negotiated screen video needs a fresh keyframe.
+	for _, pub := range videoPubs {
+		s.requestKeyframe(pub)
+	}
 	if needReneg {
 		s.renegotiate(peer)
 	}
@@ -371,7 +621,10 @@ func (s *SFU) HandleCandidate(channelID, userID string, cand webrtc.ICECandidate
 	return nil
 }
 
-// SetServerMuted immediately blocks or resumes RTP packet forwarding for a user.
+// SetServerMuted immediately blocks or resumes RTP forwarding of a user's
+// audio-bearing streams: the microphone "audio" stream AND "screen_audio" (so a
+// server-muted member cannot bypass moderation through screen-share audio).
+// "screen_video" is not affected.
 func (s *SFU) SetServerMuted(channelID, userID string, muted bool) {
 	if peer := s.getPeer(channelID, userID); peer != nil {
 		peer.serverMuted.Store(muted)
@@ -381,7 +634,98 @@ func (s *SFU) SetServerMuted(channelID, userID string, muted bool) {
 	}
 }
 
-// RemovePeer closes a user's PeerConnection and removes their track from all peers in the room.
+// SetReceiveScreen toggles whether a peer receives other members' screen
+// tracks (e.g. after a session.capabilities_update), renegotiating if needed.
+func (s *SFU) SetReceiveScreen(channelID, userID string, enabled bool) {
+	peer := s.getPeer(channelID, userID)
+	if peer == nil || peer.closed.Load() {
+		return
+	}
+	if s.setReceiveScreen(peer, enabled) {
+		s.renegotiate(peer)
+	}
+}
+
+// setReceiveScreen returns true when the peer's sender set changed.
+func (s *SFU) setReceiveScreen(peer *sfuPeer, enabled bool) bool {
+	if peer.receiveScreen.Swap(enabled) == enabled {
+		return false
+	}
+	if enabled {
+		return s.addSenderTracks(peer, s.collectSpecs(peer, false))
+	}
+	return s.removeSendersWhere(peer, func(ps *peerSender) bool { return ps.key.StreamKind.IsScreen() })
+}
+
+// PublishStream (re)activates forwarding of a user's screen stream after
+// media.publish. It reports whether the SFU currently receives a live track of
+// that kind from the user. Forwarding normally starts automatically as soon as
+// the track's RTP arrives; this only matters after a prior UnpublishStream.
+func (s *SFU) PublishStream(channelID, userID string, kind StreamKind) bool {
+	if !kind.IsScreen() {
+		return false
+	}
+	src := s.getPeer(channelID, userID)
+	if src == nil || src.closed.Load() {
+		return false
+	}
+	src.mu.Lock()
+	pub := src.published[kind]
+	src.mu.Unlock()
+	if pub == nil {
+		return false
+	}
+	if !pub.active.Swap(true) {
+		spec := senderSpec{key: pub.key, codec: pub.codec, pub: pub}
+		for _, other := range s.otherPeers(src) {
+			if s.addSenderTrack(other, spec) {
+				s.renegotiate(other)
+			}
+		}
+	}
+	return true
+}
+
+// UnpublishStream stops forwarding one screen stream of a user to every
+// subscriber (media.unpublish) and removes the forwarded tracks, while the
+// user's other streams keep flowing. It reports whether anything changed.
+func (s *SFU) UnpublishStream(channelID, userID string, kind StreamKind) bool {
+	if !kind.IsScreen() {
+		return false
+	}
+	src := s.getPeer(channelID, userID)
+	if src == nil {
+		return false
+	}
+	src.mu.Lock()
+	pub := src.published[kind]
+	src.mu.Unlock()
+	if pub == nil || !pub.active.Swap(false) {
+		return false
+	}
+	s.detachPublished(src, pub)
+	return true
+}
+
+// PublishedStreams returns the screen stream kinds currently forwarded for a user.
+func (s *SFU) PublishedStreams(channelID, userID string) []StreamKind {
+	peer := s.getPeer(channelID, userID)
+	if peer == nil || peer.closed.Load() {
+		return nil
+	}
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	var kinds []StreamKind
+	for kind, pub := range peer.published {
+		if pub.active.Load() {
+			kinds = append(kinds, kind)
+		}
+	}
+	sort.Slice(kinds, func(i, j int) bool { return kinds[i] < kinds[j] })
+	return kinds
+}
+
+// RemovePeer closes a user's PeerConnection and removes all of their tracks from all peers in the room.
 func (s *SFU) RemovePeer(channelID, userID string) {
 	s.removePeerInternal(channelID, userID, nil)
 }
@@ -417,7 +761,7 @@ func (s *SFU) removePeerInternal(channelID, userID string, target *sfuPeer) {
 	_ = peer.pc.Close()
 
 	for _, other := range others {
-		if s.removeSenderTrack(other, userID) {
+		if s.removeSendersWhere(other, func(ps *peerSender) bool { return ps.key.SourceUserID == userID }) {
 			s.renegotiate(other)
 		}
 	}
@@ -432,6 +776,55 @@ func (s *SFU) getPeer(channelID, userID string) *sfuPeer {
 	return nil
 }
 
+// otherPeers returns the live peers in src's room other than src's user.
+func (s *SFU) otherPeers(src *sfuPeer) []*sfuPeer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	room := s.rooms[src.channelID]
+	if room == nil {
+		return nil
+	}
+	out := make([]*sfuPeer, 0, len(room.peers))
+	for _, p := range room.peers {
+		if p.userID != src.userID && !p.closed.Load() {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// collectSpecs lists the tracks dst should receive from the other room members:
+// the legacy audio track of every member (when includeAudio) plus their active
+// screen streams (when dst opted into screen reception).
+func (s *SFU) collectSpecs(dst *sfuPeer, includeAudio bool) []senderSpec {
+	wantScreen := dst.receiveScreen.Load()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	room := s.rooms[dst.channelID]
+	if room == nil {
+		return nil
+	}
+	var specs []senderSpec
+	for otherID, other := range room.peers {
+		if otherID == dst.userID || other.closed.Load() {
+			continue
+		}
+		if includeAudio {
+			specs = append(specs, legacyAudioSpec(otherID))
+		}
+		if wantScreen {
+			other.mu.Lock()
+			for _, pub := range other.published {
+				if pub.active.Load() {
+					specs = append(specs, senderSpec{key: pub.key, codec: pub.codec, pub: pub})
+				}
+			}
+			other.mu.Unlock()
+		}
+	}
+	return specs
+}
+
 func (s *SFU) flushCandidatesLocked(peer *sfuPeer) {
 	for _, c := range peer.pendingCandidates {
 		_ = peer.pc.AddICECandidate(c)
@@ -439,80 +832,153 @@ func (s *SFU) flushCandidatesLocked(peer *sfuPeer) {
 	peer.pendingCandidates = nil
 }
 
-func (s *SFU) addSenderTrack(dst *sfuPeer, sourceUserID string) bool {
+func (s *SFU) addSenderTracks(dst *sfuPeer, specs []senderSpec) bool {
+	added := false
+	for _, spec := range specs {
+		if s.addSenderTrack(dst, spec) {
+			added = true
+		}
+	}
+	return added
+}
+
+func (s *SFU) addSenderTrack(dst *sfuPeer, spec senderSpec) bool {
 	if dst.closed.Load() {
 		return false
 	}
+	if spec.key.StreamKind.IsScreen() {
+		if !dst.receiveScreen.Load() || spec.pub == nil || !spec.pub.active.Load() || spec.pub.src.closed.Load() {
+			return false
+		}
+	}
 	dst.mu.Lock()
 	defer dst.mu.Unlock()
-	if _, exists := dst.localTracks[sourceUserID]; exists {
+	if _, exists := dst.localTracks[spec.key]; exists {
 		return false
 	}
-	localTrack, err := webrtc.NewTrackLocalStaticRTP(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: opusClockRate, Channels: 2},
-		"audio-"+sourceUserID,
-		sourceUserID, // stream ID == sourceUserID so clients map audio to the exact user
-	)
+	localTrack, err := webrtc.NewTrackLocalStaticRTP(spec.codec, spec.key.TrackID(), spec.key.StreamID())
 	if err != nil {
 		log.Printf("[sfu] create local track failed: %v", err)
 		return false
 	}
 	sender, err := dst.pc.AddTrack(localTrack)
 	if err != nil {
-		log.Printf("[sfu] add track to %s failed: %v", dst.userID, err)
+		log.Printf("[sfu] add track %s to %s failed: %v", spec.key.TrackID(), dst.userID, err)
 		return false
 	}
-	dst.localTracks[sourceUserID] = &peerSender{track: localTrack, sender: sender}
-
-	// Drain RTCP packets to prevent buffer buildup and enable NACK/PLI handling.
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			if _, _, rErr := sender.Read(buf); rErr != nil {
-				return
-			}
-		}
-	}()
+	ps := &peerSender{key: spec.key, track: localTrack, sender: sender, pub: spec.pub}
+	dst.localTracks[spec.key] = ps
+	go s.readSenderRTCP(ps)
 	return true
 }
 
-func (s *SFU) removeSenderTrack(dst *sfuPeer, sourceUserID string) bool {
+// readSenderRTCP drains RTCP from a forwarded track (preventing buffer buildup
+// and feeding NACK handling) and relays keyframe requests for screen video
+// back to the publisher.
+func (s *SFU) readSenderRTCP(ps *peerSender) {
+	buf := make([]byte, 1500)
+	relayKeyframes := ps.pub != nil && ps.key.StreamKind == StreamKindScreenVideo
+	for {
+		n, _, err := ps.sender.Read(buf)
+		if err != nil {
+			return
+		}
+		if !relayKeyframes {
+			continue
+		}
+		pkts, err := rtcp.Unmarshal(buf[:n])
+		if err != nil {
+			continue
+		}
+		for _, pkt := range pkts {
+			switch pkt.(type) {
+			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+				s.requestKeyframe(ps.pub)
+			}
+		}
+	}
+}
+
+// requestKeyframe asks a screen-video publisher for a keyframe (rate limited).
+func (s *SFU) requestKeyframe(pub *publishedTrack) {
+	if pub == nil || pub.src.closed.Load() || !pub.active.Load() {
+		return
+	}
+	now := time.Now().UnixMilli()
+	last := pub.lastKeyframeReqMs.Load()
+	if now-last < keyframeMinIntervalMs || !pub.lastKeyframeReqMs.CompareAndSwap(last, now) {
+		return
+	}
+	_ = pub.src.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(pub.ssrc)}})
+}
+
+// removeSendersWhere removes every forwarded track of dst matching pred.
+func (s *SFU) removeSendersWhere(dst *sfuPeer, pred func(*peerSender) bool) bool {
 	if dst.closed.Load() {
 		return false
 	}
 	dst.mu.Lock()
 	defer dst.mu.Unlock()
-	ps, ok := dst.localTracks[sourceUserID]
-	if !ok {
-		return false
+	removed := false
+	for key, ps := range dst.localTracks {
+		if !pred(ps) {
+			continue
+		}
+		delete(dst.localTracks, key)
+		_ = dst.pc.RemoveTrack(ps.sender)
+		removed = true
 	}
-	delete(dst.localTracks, sourceUserID)
-	_ = dst.pc.RemoveTrack(ps.sender)
-	return true
+	return removed
+}
+
+// detachPublished removes the forwarded tracks fed by pub from every subscriber.
+func (s *SFU) detachPublished(src *sfuPeer, pub *publishedTrack) {
+	for _, other := range s.otherPeers(src) {
+		if s.removeSendersWhere(other, func(ps *peerSender) bool { return ps.pub == pub }) {
+			s.renegotiate(other)
+		}
+	}
+}
+
+// endPublishedTrack cleans up after a screen track's RTP loop ended.
+func (s *SFU) endPublishedTrack(src *sfuPeer, pub *publishedTrack) {
+	pub.active.Store(false)
+	src.mu.Lock()
+	current := src.published[pub.key.StreamKind] == pub
+	if current {
+		delete(src.published, pub.key.StreamKind)
+	}
+	src.mu.Unlock()
+
+	s.detachPublished(src, pub)
+	if !current {
+		return // superseded by a newer track of the same kind
+	}
+	// If the user already reconnected with a new PeerConnection that publishes
+	// the same kind again, this stale end must not clobber the new stream state.
+	if cur := s.getPeer(src.channelID, src.userID); cur != nil && cur != src {
+		cur.mu.Lock()
+		_, republished := cur.published[pub.key.StreamKind]
+		cur.mu.Unlock()
+		if republished {
+			return
+		}
+	}
+	log.Printf("[sfu] stream ended user=%s room=%s kind=%s", src.userID, src.channelID, pub.key.StreamKind)
+	s.emitStream(StreamEvent{
+		ChannelID:  src.channelID,
+		UserID:     src.userID,
+		StreamKind: pub.key.StreamKind,
+		Active:     false,
+		Codec:      pub.codec.MimeType,
+	})
 }
 
 func (s *SFU) onPeerConnected(peer *sfuPeer) {
 	if peer.closed.Load() {
 		return
 	}
-	s.mu.RLock()
-	room := s.rooms[peer.channelID]
-	var existingIDs []string
-	if room != nil {
-		for otherID, other := range room.peers {
-			if otherID != peer.userID && !other.closed.Load() {
-				existingIDs = append(existingIDs, otherID)
-			}
-		}
-	}
-	s.mu.RUnlock()
-
-	added := false
-	for _, otherID := range existingIDs {
-		if s.addSenderTrack(peer, otherID) {
-			added = true
-		}
-	}
+	added := s.addSenderTracks(peer, s.collectSpecs(peer, true))
 
 	peer.mu.Lock()
 	pending := peer.renegotiatePending
@@ -526,6 +992,9 @@ func (s *SFU) onPeerConnected(peer *sfuPeer) {
 	}
 }
 
+// renegotiate sends a server offer to peer, or marks it pending until the peer
+// is connected and its signaling state is stable. It must never be invoked
+// synchronously from inside a Pion callback.
 func (s *SFU) renegotiate(peer *sfuPeer) {
 	if peer.closed.Load() {
 		return
@@ -558,23 +1027,55 @@ func (s *SFU) renegotiate(peer *sfuPeer) {
 }
 
 func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
-	// Ensure all existing peers in the room receive this new track.
-	s.mu.RLock()
-	room := s.rooms[src.channelID]
-	var others []*sfuPeer
-	if room != nil {
-		for _, p := range room.peers {
-			if p.userID != src.userID && !p.closed.Load() {
-				others = append(others, p)
-			}
+	kind := InferStreamKind(remote.Kind(), remote.ID(), remote.StreamID())
+	key := TrackKey{SourceUserID: src.userID, StreamKind: kind}
+	codecName := remote.Codec().MimeType
+
+	spec := legacyAudioSpec(src.userID)
+	var pub *publishedTrack
+	if kind.IsScreen() {
+		c := remote.Codec().RTPCodecCapability
+		pub = &publishedTrack{
+			key: key,
+			src: src,
+			codec: webrtc.RTPCodecCapability{
+				MimeType:    c.MimeType,
+				ClockRate:   c.ClockRate,
+				Channels:    c.Channels,
+				SDPFmtpLine: c.SDPFmtpLine,
+			},
+			ssrc: remote.SSRC(),
+		}
+		pub.active.Store(true)
+		src.mu.Lock()
+		prev := src.published[kind]
+		src.published[kind] = pub
+		src.mu.Unlock()
+		if prev != nil {
+			prev.active.Store(false)
+			s.detachPublished(src, prev)
+		}
+		spec = senderSpec{key: key, codec: pub.codec, pub: pub}
+		defer s.endPublishedTrack(src, pub)
+		if !src.closed.Load() {
+			s.emitStream(StreamEvent{
+				ChannelID:  src.channelID,
+				UserID:     src.userID,
+				StreamKind: kind,
+				Active:     true,
+				Codec:      codecName,
+			})
 		}
 	}
-	s.mu.RUnlock()
 
-	for _, other := range others {
-		if s.addSenderTrack(other, src.userID) {
+	// Ensure all existing peers in the room receive this track.
+	for _, other := range s.otherPeers(src) {
+		if s.addSenderTrack(other, spec) {
 			s.renegotiate(other)
 		}
+	}
+	if pub != nil && kind == StreamKindScreenVideo {
+		s.requestKeyframe(pub)
 	}
 
 	type forwardTarget struct {
@@ -586,21 +1087,24 @@ func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
 		pkt, _, err := remote.ReadRTP()
 		if err != nil {
 			if err != io.EOF && !src.closed.Load() {
-				log.Printf("[sfu] read rtp ended user=%s room=%s: %v", src.userID, src.channelID, err)
+				log.Printf("[sfu] read rtp ended user=%s room=%s kind=%s: %v", src.userID, src.channelID, kind, err)
 			}
 			return
 		}
-		if src.serverMuted.Load() {
+		if kind.IsAudio() && src.serverMuted.Load() {
+			continue
+		}
+		if pub != nil && !pub.active.Load() {
 			continue
 		}
 
 		// Detect active speaker from RFC 6464 audio-level header extension when present.
-		if isPacketSpeaking(pkt) {
+		if kind == StreamKindAudio && isPacketSpeaking(pkt) {
 			src.speakingUntilMs.Store(time.Now().UnixMilli() + 450)
 		}
 
 		s.mu.RLock()
-		room = s.rooms[src.channelID]
+		room := s.rooms[src.channelID]
 		var targets []forwardTarget
 		if room != nil {
 			for _, other := range room.peers {
@@ -608,7 +1112,7 @@ func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
 					continue
 				}
 				other.mu.Lock()
-				if ps := other.localTracks[src.userID]; ps != nil {
+				if ps := other.localTracks[key]; ps != nil && ps.pub == pub {
 					targets = append(targets, forwardTarget{userID: other.userID, track: ps.track})
 				}
 				other.mu.Unlock()
@@ -618,25 +1122,26 @@ func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
 
 		for _, t := range targets {
 			cp := *pkt
+			logKey := t.userID + "/" + string(kind)
 			if wErr := t.track.WriteRTP(&cp); wErr == nil {
 				src.mu.Lock()
-				first := !src.forwardedOnce[t.userID]
+				first := !src.forwardedOnce[logKey]
 				if first {
-					src.forwardedOnce[t.userID] = true
+					src.forwardedOnce[logKey] = true
 				}
 				src.mu.Unlock()
 				if first {
-					log.Printf("[sfu] forwarding audio src=%s -> dst=%s room=%s", src.userID, t.userID, src.channelID)
+					log.Printf("[sfu] forwarding %s src=%s -> dst=%s room=%s", kind, src.userID, t.userID, src.channelID)
 				}
 			} else if !errors.Is(wErr, io.ErrClosedPipe) {
 				src.mu.Lock()
-				firstErr := !src.writeErrLogged[t.userID]
+				firstErr := !src.writeErrLogged[logKey]
 				if firstErr {
-					src.writeErrLogged[t.userID] = true
+					src.writeErrLogged[logKey] = true
 				}
 				src.mu.Unlock()
 				if firstErr {
-					log.Printf("[sfu] write rtp failed src=%s -> dst=%s room=%s: %v", src.userID, t.userID, src.channelID, wErr)
+					log.Printf("[sfu] write rtp failed %s src=%s -> dst=%s room=%s: %v", kind, src.userID, t.userID, src.channelID, wErr)
 				}
 			}
 		}

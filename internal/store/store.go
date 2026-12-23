@@ -138,7 +138,8 @@ CREATE TABLE IF NOT EXISTS channels (
 	transport_mode TEXT NOT NULL DEFAULT 'auto',
 	p2p_max_peers INTEGER NOT NULL DEFAULT 6,
 	audio_profile TEXT NOT NULL DEFAULT 'voice',
-	is_temporary INTEGER NOT NULL DEFAULT 0
+	is_temporary INTEGER NOT NULL DEFAULT 0,
+	room_plugins_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -189,6 +190,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 		return err
 	}
 	if err := s.ensureColumn("server_settings", "plugins_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("channels", "room_plugins_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
 		return err
 	}
 	if err := s.ensureColumn("attachments", "storage_backend", "TEXT NOT NULL DEFAULT 'local'"); err != nil {
@@ -593,7 +597,7 @@ func (s *Store) ConsumeInvite(code string) error {
 }
 
 func (s *Store) ListChannels() ([]protocol.Channel, error) {
-	rows, err := s.db.Query(`SELECT id, parent_id, name, kind, user_limit, password_hash, position, transport_mode, p2p_max_peers, audio_profile, is_temporary FROM channels ORDER BY position ASC, id ASC`)
+	rows, err := s.db.Query(`SELECT id, parent_id, name, kind, user_limit, password_hash, position, transport_mode, p2p_max_peers, audio_profile, is_temporary, room_plugins_json FROM channels ORDER BY position ASC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -604,7 +608,8 @@ func (s *Store) ListChannels() ([]protocol.Channel, error) {
 		var parent sql.NullString
 		var pwHash string
 		var isTemp int
-		if err := rows.Scan(&c.ID, &parent, &c.Name, &c.Kind, &c.UserLimit, &pwHash, &c.Position, &c.TransportMode, &c.P2PMaxPeers, &c.AudioProfile, &isTemp); err != nil {
+		var roomPluginsJSON sql.NullString
+		if err := rows.Scan(&c.ID, &parent, &c.Name, &c.Kind, &c.UserLimit, &pwHash, &c.Position, &c.TransportMode, &c.P2PMaxPeers, &c.AudioProfile, &isTemp, &roomPluginsJSON); err != nil {
 			return nil, err
 		}
 		if parent.Valid {
@@ -613,6 +618,7 @@ func (s *Store) ListChannels() ([]protocol.Channel, error) {
 		}
 		c.HasPassword = pwHash != ""
 		c.IsTemporary = isTemp != 0
+		c.RoomPlugins = decodeRoomPlugins(roomPluginsJSON.String)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -622,8 +628,9 @@ func (s *Store) GetChannel(channelID string) (ChannelRecord, error) {
 	var cr ChannelRecord
 	var parent sql.NullString
 	var isTemp int
-	err := s.db.QueryRow(`SELECT id, parent_id, name, kind, user_limit, password_hash, position, transport_mode, p2p_max_peers, audio_profile, is_temporary FROM channels WHERE id = ?`, channelID).
-		Scan(&cr.ID, &parent, &cr.Name, &cr.Kind, &cr.UserLimit, &cr.PasswordHash, &cr.Position, &cr.TransportMode, &cr.P2PMaxPeers, &cr.AudioProfile, &isTemp)
+	var roomPluginsJSON sql.NullString
+	err := s.db.QueryRow(`SELECT id, parent_id, name, kind, user_limit, password_hash, position, transport_mode, p2p_max_peers, audio_profile, is_temporary, room_plugins_json FROM channels WHERE id = ?`, channelID).
+		Scan(&cr.ID, &parent, &cr.Name, &cr.Kind, &cr.UserLimit, &cr.PasswordHash, &cr.Position, &cr.TransportMode, &cr.P2PMaxPeers, &cr.AudioProfile, &isTemp, &roomPluginsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return cr, ErrNotFound
 	}
@@ -636,6 +643,7 @@ func (s *Store) GetChannel(channelID string) (ChannelRecord, error) {
 	}
 	cr.HasPassword = cr.PasswordHash != ""
 	cr.IsTemporary = isTemp != 0
+	cr.RoomPlugins = decodeRoomPlugins(roomPluginsJSON.String)
 	return cr, nil
 }
 
@@ -652,24 +660,38 @@ func (s *Store) CreateChannel(c ChannelRecord) (protocol.Channel, error) {
 	if c.AudioProfile == "" {
 		c.AudioProfile = "voice"
 	}
+	if c.RoomPlugins == nil {
+		c.RoomPlugins = []protocol.RoomPlugin{}
+	}
+	roomPluginsJSON, err := encodeRoomPlugins(c.RoomPlugins)
+	if err != nil {
+		return c.Channel, err
+	}
 	var parent any
 	if c.ParentID != nil {
 		parent = *c.ParentID
 	}
-	_, err := s.db.Exec(`INSERT INTO channels (id, parent_id, name, kind, user_limit, password_hash, position, transport_mode, p2p_max_peers, audio_profile, is_temporary)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, parent, c.Name, c.Kind, c.UserLimit, c.PasswordHash, c.Position, c.TransportMode, c.P2PMaxPeers, c.AudioProfile, boolInt(c.IsTemporary))
+	_, err = s.db.Exec(`INSERT INTO channels (id, parent_id, name, kind, user_limit, password_hash, position, transport_mode, p2p_max_peers, audio_profile, is_temporary, room_plugins_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, parent, c.Name, c.Kind, c.UserLimit, c.PasswordHash, c.Position, c.TransportMode, c.P2PMaxPeers, c.AudioProfile, boolInt(c.IsTemporary), roomPluginsJSON)
 	c.HasPassword = c.PasswordHash != ""
 	return c.Channel, err
 }
 
 func (s *Store) UpdateChannel(c ChannelRecord) (protocol.Channel, error) {
+	if c.RoomPlugins == nil {
+		c.RoomPlugins = []protocol.RoomPlugin{}
+	}
+	roomPluginsJSON, err := encodeRoomPlugins(c.RoomPlugins)
+	if err != nil {
+		return c.Channel, err
+	}
 	var parent any
 	if c.ParentID != nil {
 		parent = *c.ParentID
 	}
-	_, err := s.db.Exec(`UPDATE channels SET parent_id=?, name=?, user_limit=?, password_hash=?, position=?, transport_mode=?, p2p_max_peers=?, audio_profile=? WHERE id=?`,
-		parent, c.Name, c.UserLimit, c.PasswordHash, c.Position, c.TransportMode, c.P2PMaxPeers, c.AudioProfile, c.ID)
+	_, err = s.db.Exec(`UPDATE channels SET parent_id=?, name=?, user_limit=?, password_hash=?, position=?, transport_mode=?, p2p_max_peers=?, audio_profile=?, room_plugins_json=? WHERE id=?`,
+		parent, c.Name, c.UserLimit, c.PasswordHash, c.Position, c.TransportMode, c.P2PMaxPeers, c.AudioProfile, roomPluginsJSON, c.ID)
 	c.HasPassword = c.PasswordHash != ""
 	return c.Channel, err
 }
@@ -1041,6 +1063,37 @@ func decodeAttachments(raw string) []protocol.Attachment {
 	}
 	if out == nil {
 		out = []protocol.Attachment{}
+	}
+	return out
+}
+
+func encodeRoomPlugins(plugins []protocol.RoomPlugin) (string, error) {
+	if plugins == nil {
+		plugins = []protocol.RoomPlugin{}
+	}
+	b, err := json.Marshal(plugins)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func decodeRoomPlugins(raw string) []protocol.RoomPlugin {
+	if strings.TrimSpace(raw) == "" {
+		return []protocol.RoomPlugin{}
+	}
+	var parsed []protocol.RoomPlugin
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return []protocol.RoomPlugin{}
+	}
+	out := make([]protocol.RoomPlugin, 0, len(parsed))
+	for _, p := range parsed {
+		// Defense-in-depth: never emit non-web-extension or incomplete
+		// declarations even if the SQLite database was modified out-of-band.
+		if p.Kind != protocol.RoomPluginKindWebExtension || p.ID == "" || p.Version == "" {
+			continue
+		}
+		out = append(out, p)
 	}
 	return out
 }

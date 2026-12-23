@@ -155,6 +155,18 @@ func runServe(cfgPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	wasmHost, err := initWasmPluginHost(ctx, cfg, srv)
+	if err != nil {
+		return fmt.Errorf("init wasm plugin host: %w", err)
+	}
+	if wasmHost != nil {
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer closeCancel()
+			_ = wasmHost.Close(closeCtx)
+		}()
+	}
+
 	go func() { _ = sup.Run(ctx) }()
 	go srv.StartStorageCleanup(ctx)
 

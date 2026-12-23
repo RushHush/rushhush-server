@@ -27,6 +27,37 @@ type Config struct {
 	Plugins  PluginsConfig  `json:"plugins" yaml:"plugins"`
 	Storage  StorageConfig  `json:"storage" yaml:"storage"`
 	Logging  LoggingConfig  `json:"logging" yaml:"logging"`
+	// WasmPlugins configures the server-side wazero plugin host (Plugin V2 Phase 2A).
+	// Disabled by default: no plugin is loaded and nothing changes at runtime.
+	WasmPlugins WasmPluginsConfig `json:"wasm_plugins" yaml:"wasm_plugins"`
+}
+
+// WasmPluginsConfig configures internal/pluginhost.
+type WasmPluginsConfig struct {
+	Enabled bool `json:"enabled" yaml:"enabled"`
+	// Dir defaults to <data_dir>/plugins.
+	Dir string `json:"dir" yaml:"dir"`
+	// DevMode accepts unsigned packages and untrusted-but-valid signatures (never
+	// invalid signatures, digest mismatches, revoked keys or unsafe archives).
+	DevMode bool `json:"dev_mode" yaml:"dev_mode"`
+	// TrustedPublicKeys: bare std-base64 Ed25519 keys or "sha256:<hex>=<base64>".
+	TrustedPublicKeys []string `json:"trusted_public_keys" yaml:"trusted_public_keys"`
+	// RevokedKeyIDs: "sha256:<hex>" fingerprints refused even in dev mode.
+	RevokedKeyIDs []string `json:"revoked_key_ids" yaml:"revoked_key_ids"`
+	// MaxMemoryMiB is the per plugin linear memory cap (default 64, max 512).
+	MaxMemoryMiB int `json:"max_memory_mib" yaml:"max_memory_mib"`
+	// CallTimeoutMS is the per guest call deadline (default 250).
+	CallTimeoutMS int `json:"call_timeout_ms" yaml:"call_timeout_ms"`
+	// Interpreter forces the wazero interpreter instead of its pure-Go compiler.
+	Interpreter bool `json:"interpreter" yaml:"interpreter"`
+}
+
+// PluginsDir returns the wasm plugin storage root.
+func (c Config) PluginsDir() string {
+	if c.WasmPlugins.Dir != "" {
+		return c.WasmPlugins.Dir
+	}
+	return filepath.Join(c.Server.DataDir, "plugins")
 }
 
 type StorageConfig struct {

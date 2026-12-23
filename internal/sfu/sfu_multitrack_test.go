@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 )
@@ -402,6 +403,29 @@ func TestSDPSessionIdentity(t *testing.T) {
 	}
 	if fp, ufrag := sdpSessionIdentity("v=0\r\n"); fp != "" || ufrag != "" {
 		t.Fatalf("expected empty identity, got %q %q", fp, ufrag)
+	}
+}
+
+func TestStripHeaderExtensions(t *testing.T) {
+	pkt := &rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96}, Payload: []byte{1, 2, 3}}
+	if err := pkt.Header.SetExtension(3, []byte{0x10}); err != nil {
+		t.Fatal(err)
+	}
+	stripHeaderExtensions(pkt)
+	if pkt.Header.Extension || len(pkt.Header.Extensions) != 0 || pkt.Header.ExtensionProfile != 0 {
+		t.Fatalf("extensions not stripped: %+v", pkt.Header)
+	}
+	raw, err := pkt.Marshal()
+	if err != nil {
+		t.Fatalf("marshal stripped packet: %v", err)
+	}
+	var back rtp.Packet
+	if err := back.Unmarshal(raw); err != nil || back.Header.Extension || len(back.Payload) != 3 {
+		t.Fatalf("round trip failed: err=%v hdr=%+v", err, back.Header)
+	}
+	// Interceptors (e.g. TWCC) can still add their own extension afterwards.
+	if err := pkt.Header.SetExtension(5, []byte{0x01, 0x02}); err != nil || !pkt.Header.Extension {
+		t.Fatalf("re-adding extension failed: %v", err)
 	}
 }
 

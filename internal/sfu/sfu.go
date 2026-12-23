@@ -1094,8 +1094,14 @@ func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
 		if kind.IsAudio() && src.serverMuted.Load() {
 			continue
 		}
-		if pub != nil && !pub.active.Load() {
-			continue
+		if pub != nil {
+			if !pub.active.Load() {
+				continue
+			}
+			// Header-extension IDs are negotiated per PeerConnection; forwarding the
+			// publisher's IDs could be misread by subscribers. Screen passthrough
+			// does not need them (legacy audio forwarding is left untouched).
+			stripHeaderExtensions(pkt)
 		}
 
 		// Detect active speaker from RFC 6464 audio-level header extension when present.
@@ -1145,6 +1151,14 @@ func (s *SFU) fanOutTrack(src *sfuPeer, remote *webrtc.TrackRemote) {
 				}
 			}
 		}
+	}
+}
+
+func stripHeaderExtensions(pkt *rtp.Packet) {
+	if pkt.Header.Extension || len(pkt.Header.Extensions) > 0 {
+		pkt.Header.Extension = false
+		pkt.Header.Extensions = nil
+		pkt.Header.ExtensionProfile = 0
 	}
 }
 

@@ -53,6 +53,12 @@ type ServerInfo struct {
 	SFUEnabled           bool          `json:"sfuEnabled"`
 	GameLanEnabled       bool          `json:"gameLanEnabled"`
 	Capabilities         []string      `json:"capabilities,omitempty"`
+	// PluginRegistryURL is the effective plugin registry index URL (official
+	// default when not customized).
+	PluginRegistryURL string `json:"pluginRegistryUrl,omitempty"`
+	// PluginTrustedKeys are server-declared custom registry Ed25519 public
+	// keys (standard Base64). Clients must confirm before trusting them.
+	PluginTrustedKeys []string `json:"pluginTrustedKeys,omitempty"`
 }
 
 // ReadinessResponse matches GET /api/v1/readyz.
@@ -185,14 +191,14 @@ type JoinChannelResponse struct {
 }
 
 type VoiceMemberState struct {
-	UserID          string          `json:"userId"`
-	DisplayName     string          `json:"displayName"`
-	Platform        string          `json:"platform"`
-	SupportsP2P     bool            `json:"supportsEasyTierP2p"`
-	PrivacyRelay    bool            `json:"privacyRelayOnly"`
-	Muted           bool            `json:"muted"`
-	Deafened        bool            `json:"deafened"`
-	ServerMuted     bool            `json:"serverMuted"`
+	UserID           string          `json:"userId"`
+	DisplayName      string          `json:"displayName"`
+	Platform         string          `json:"platform"`
+	SupportsP2P      bool            `json:"supportsEasyTierP2p"`
+	PrivacyRelay     bool            `json:"privacyRelayOnly"`
+	Muted            bool            `json:"muted"`
+	Deafened         bool            `json:"deafened"`
+	ServerMuted      bool            `json:"serverMuted"`
 	ActiveTransport  ActiveTransport `json:"activeTransport"`
 	RTTMs            int             `json:"rttMs,omitempty"`
 	AudioTier        string          `json:"audioTier,omitempty"`
@@ -369,6 +375,8 @@ type ServerSettings struct {
 	DefaultTransportMode TransportMode `json:"defaultTransportMode"`
 	DefaultP2PMaxPeers   int           `json:"defaultP2pMaxPeers"`
 	ExtraBootstrapPeers  []string      `json:"extraBootstrapPeers"`
+	PluginRegistryURL    string        `json:"pluginRegistryUrl"`
+	PluginTrustedKeys    []string      `json:"pluginTrustedKeys"`
 }
 
 type GameLanSettings struct {

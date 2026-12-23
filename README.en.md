@@ -53,6 +53,7 @@ rushhush-server backup     # Back up SQLite database and configuration
 
 - See [`rushhush-docs/deploy/`](https://github.com/RushHush/rushhush-docs/tree/main/deploy) for `config.example.yaml` and the full self-host guide.
 - **Object Storage**: Configure `local`, `aliyun_oss`, or `s3` via `config.yaml` or live from `/admin` → **Storage** tab (includes `write / stat / presign / delete` probe and hot reload). When locked by environment variables, the Admin UI switches to read-only.
+- **Plugin Registry**: the `plugins:` block in `config.yaml` sets `registry_url` (default/empty = official `https://rushhush.github.io/rushhush-plugins/index.json`), `trusted_public_keys` (custom registry Ed25519 keys as 44-char standard Base64, or `sha256:<hex>=<base64>`) and `allow_official_fallback` (default `false`); older config files without the block keep working. Admins can override `pluginRegistryUrl` / `pluginTrustedKeys` at runtime via `PATCH /api/v1/admin/settings` (persisted in SQLite, takes precedence over `config.yaml`, no restart; an empty string resets to the official registry). URLs must be `https://`; `http://` is only allowed for `localhost` / private LAN IPs. Effective values are exposed to clients in `GET /api/v1/server/info`.
 
 ## Development, Testing & Build
 

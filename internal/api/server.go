@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -166,6 +167,7 @@ func (s *Server) ServerInfo() protocol.ServerInfo {
 		defMode = st.DefaultTransportMode
 	}
 	gl, _ := s.store.GetGameLanSettings()
+	plugins := s.PluginSettings()
 	caps := []string{"voice.opus", "storage.presign"}
 	if s.cfg.SFU.Enabled && s.sfu != nil {
 		// Embedded SFU forwards (sourceUserID, streamKind) screen_video/screen_audio tracks.
@@ -187,7 +189,21 @@ func (s *Server) ServerInfo() protocol.ServerInfo {
 		SFUEnabled:           s.cfg.SFU.Enabled && s.sfu != nil,
 		GameLanEnabled:       gl.Enabled && s.cfg.EasyTier.Enabled,
 		Capabilities:         caps,
+		PluginRegistryURL:    plugins.RegistryURL,
+		PluginTrustedKeys:    plugins.TrustedPublicKeys,
 	}
+}
+
+// PluginSettings returns the effective plugin registry configuration:
+// runtime overrides (SQLite server_settings.plugins_json) > config.yaml
+// `plugins:` > built-in official default. Read per call, so admin changes
+// apply to new requests without restart.
+func (s *Server) PluginSettings() config.PluginsConfig {
+	var ov config.PluginOverrides
+	if s.store != nil {
+		ov, _ = s.store.GetPluginOverrides()
+	}
+	return config.ResolvePlugins(s.cfg.Plugins, ov)
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
@@ -1197,7 +1213,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
-	st, err := s.store.GetSettings()
+	st, err := s.adminSettings()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 		return
@@ -1205,18 +1221,113 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+// adminSettings returns stored settings plus the effective plugin registry fields.
+func (s *Server) adminSettings() (protocol.ServerSettings, error) {
+	st, err := s.store.GetSettings()
+	if err != nil {
+		return st, err
+	}
+	plugins := s.PluginSettings()
+	st.PluginRegistryURL = plugins.RegistryURL
+	st.PluginTrustedKeys = plugins.TrustedPublicKeys
+	return st, nil
+}
+
+// pluginSettingsPatch captures plugin fields of PATCH /admin/settings; nil
+// (absent or null) means "leave unchanged".
+type pluginSettingsPatch struct {
+	PluginRegistryURL *string   `json:"pluginRegistryUrl"`
+	PluginTrustedKeys *[]string `json:"pluginTrustedKeys"`
+}
+
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
-	var req protocol.ServerSettings
-	if !decodeJSON(w, r, &req) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid JSON payload.")
 		return
 	}
+	// PATCH semantics: start from the current settings and overlay only the
+	// fields present in the request body.
+	req, err := s.store.GetSettings()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
+	var patch pluginSettingsPatch
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid JSON payload.")
+		return
+	}
+	if err := json.Unmarshal(body, &patch); err != nil {
+		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid JSON payload.")
+		return
+	}
+
+	before := s.PluginSettings()
+	ov, err := s.store.GetPluginOverrides()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
+	pluginsChanged := false
+	if patch.PluginRegistryURL != nil {
+		normalized, err := config.NormalizePluginRegistryURL(*patch.PluginRegistryURL)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "PLUGIN_REGISTRY_URL_INVALID", err.Error())
+			return
+		}
+		// Empty string resets to the official default registry.
+		ov.RegistryURL = &normalized
+		pluginsChanged = true
+	}
+	if patch.PluginTrustedKeys != nil {
+		keys, err := config.NormalizeTrustedPublicKeys(*patch.PluginTrustedKeys)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "BAD_REQUEST", err.Error())
+			return
+		}
+		ov.TrustedPublicKeys = &keys
+		pluginsChanged = true
+	}
+
 	if err := s.store.UpdateSettings(req); err != nil {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 		return
 	}
+	if pluginsChanged {
+		if err := s.store.UpdatePluginOverrides(ov); err != nil {
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+			return
+		}
+	}
 	s.store.AddAuditLog(u.ID, "settings.updated", "server_settings", "1", map[string]any{"registrationMode": req.RegistrationMode, "allowGuest": req.AllowGuest})
-	writeJSON(w, http.StatusOK, req)
+	after := s.PluginSettings()
+	if pluginsChanged {
+		s.store.AddAuditLog(u.ID, "settings.plugins_updated", "server_settings", "1", map[string]any{
+			"previousRegistryUrl": before.RegistryURL,
+			"registryUrl":         after.RegistryURL,
+			"official":            config.IsOfficialPluginRegistry(after.RegistryURL),
+			"trustedKeyIds":       pluginKeyIDs(after.TrustedPublicKeys),
+			"previousKeyIds":      pluginKeyIDs(before.TrustedPublicKeys),
+		})
+	}
+	out, err := s.adminSettings()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func pluginKeyIDs(keys []string) []string {
+	ids := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if _, id, err := config.ParseTrustedPublicKey(k); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func (s *Server) handleGetGameLan(w http.ResponseWriter, _ *http.Request) {

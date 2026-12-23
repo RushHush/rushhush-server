@@ -30,18 +30,25 @@ const (
 	maxSendsPerCall   = 5
 	maxMessageBytes   = 4000
 	maxChannelIDBytes = 128
+	maxSlotBytes      = 64
+	maxUIJSONBytes    = 256 << 10
 	maxEventBytes     = 64 << 10
 	pageSize          = 64 << 10
 )
 
-// importPermission maps each linkable host import to the permission it requires
-// ("" = always available).
+// importPermission maps each permission-only linkable host import to the
+// permission it requires ("" = always available). ui_publish and ui_clear
+// additionally require ui.mode == "declarative" and are checked separately.
 var importPermission = map[string]string{
 	"log":          "",
 	"kv_get":       "storage.kv",
 	"kv_set":       "storage.kv",
 	"kv_delete":    "storage.kv",
 	"message_send": "message.send",
+}
+
+func allowsDeclarativeUI(m *Manifest) bool {
+	return m != nil && m.UI != nil && m.UI.Mode == "declarative" && m.HasPermission("ui.slots")
 }
 
 type outgoingMessage struct {
@@ -119,14 +126,34 @@ func (h *Host) compileChecked(ctx context.Context, wasm []byte, m *Manifest) (wa
 		return fail(fmt.Errorf("%w: memory imports are not allowed", ErrImportDenied))
 	}
 	var denied []string
+	i32 := api.ValueTypeI32
 	for _, def := range compiled.ImportedFunctions() {
 		modName, name, _ := def.Import()
-		perm, known := importPermission[name]
-		switch {
-		case modName != HostModule || !known:
+		if modName != HostModule {
 			denied = append(denied, modName+"."+name+" (unknown import)")
-		case perm != "" && !m.HasPermission(perm):
-			denied = append(denied, modName+"."+name+" (requires permission "+perm+")")
+			continue
+		}
+		switch name {
+		case "ui_publish":
+			if !allowsDeclarativeUI(m) {
+				denied = append(denied, modName+"."+name+" (requires ui.mode=declarative and permission ui.slots)")
+			} else if !sameTypes(def.ParamTypes(), []api.ValueType{i32, i32, i32, i32}) || !sameTypes(def.ResultTypes(), []api.ValueType{i32}) {
+				return fail(fmt.Errorf("%w: import %s.%s has the wrong signature", ErrModuleInvalid, modName, name))
+			}
+		case "ui_clear":
+			if !allowsDeclarativeUI(m) {
+				denied = append(denied, modName+"."+name+" (requires ui.mode=declarative and permission ui.slots)")
+			} else if !sameTypes(def.ParamTypes(), []api.ValueType{i32, i32}) || !sameTypes(def.ResultTypes(), []api.ValueType{i32}) {
+				return fail(fmt.Errorf("%w: import %s.%s has the wrong signature", ErrModuleInvalid, modName, name))
+			}
+		default:
+			perm, known := importPermission[name]
+			switch {
+			case !known:
+				denied = append(denied, modName+"."+name+" (unknown import)")
+			case perm != "" && !m.HasPermission(perm):
+				denied = append(denied, modName+"."+name+" (requires permission "+perm+")")
+			}
 		}
 	}
 	if len(denied) > 0 {
@@ -314,6 +341,10 @@ func (in *instance) linkHostModule(ctx context.Context, m *Manifest) error {
 	}
 	if m.HasPermission("message.send") {
 		b.NewFunctionBuilder().WithFunc(in.hostMessageSend).Export("message_send")
+	}
+	if allowsDeclarativeUI(m) {
+		b.NewFunctionBuilder().WithFunc(in.hostUIPublish).Export("ui_publish")
+		b.NewFunctionBuilder().WithFunc(in.hostUIClear).Export("ui_clear")
 	}
 	_, err := b.Instantiate(ctx)
 	return err
@@ -575,5 +606,33 @@ func (in *instance) hostMessageSend(_ context.Context, m api.Module, cptr, clen,
 	}
 	in.sendBudget--
 	in.outbox = append(in.outbox, outgoingMessage{channelID: string(ch), content: string(text)})
+	return 0
+}
+
+// hostUIPublish is a server-side no-op stub for cross-platform declarative UI
+// plugins. It validates guest memory bounds and UTF-8 without rendering.
+func (in *instance) hostUIPublish(_ context.Context, m api.Module, sptr, slen, nptr, nlen uint32) int32 {
+	slot, ok := readGuest(m, sptr, slen, maxSlotBytes)
+	if !ok || len(slot) == 0 || !utf8.Valid(slot) {
+		return -2
+	}
+	nodes, ok := readGuest(m, nptr, nlen, maxUIJSONBytes)
+	if !ok || len(nodes) == 0 || !utf8.Valid(nodes) {
+		return -2
+	}
+	return 0
+}
+
+// hostUIClear is a server-side no-op stub for cross-platform declarative UI
+// plugins. slen == 0 clears all slots and succeeds; non-zero ranges are
+// bounds- and UTF-8-checked.
+func (in *instance) hostUIClear(_ context.Context, m api.Module, sptr, slen uint32) int32 {
+	if slen == 0 {
+		return 0
+	}
+	slot, ok := readGuest(m, sptr, slen, maxSlotBytes)
+	if !ok || !utf8.Valid(slot) {
+		return -2
+	}
 	return 0
 }

@@ -105,7 +105,14 @@ func NormalizePluginRegistryURL(raw string) (string, error) {
 	if p := u.Port(); p != "" && strings.HasPrefix(p, "0") {
 		return invalid("invalid port")
 	}
+	if strings.Contains(host, "%") {
+		return invalid("IPv6 zone identifiers are not allowed")
+	}
 	ip := net.ParseIP(host)
+	if ip == nil && isNumericLikeHost(host) {
+		// e.g. 2852039166 or 0xa9fea9fe: non-dotted IPv4 forms some resolvers accept.
+		return invalid("non-standard numeric IP host")
+	}
 	if ip != nil && (ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast()) {
 		return invalid("link-local, unspecified or multicast hosts are not allowed")
 	}
@@ -115,6 +122,29 @@ func NormalizePluginRegistryURL(raw string) (string, error) {
 	u.Scheme = scheme
 	u.Host = strings.ToLower(u.Host)
 	return u.String(), nil
+}
+
+// isNumericLikeHost reports whether a non-IP host's last label is numeric or
+// hex (0x...). Real TLDs are never numeric, so such hosts can only be
+// alternative IPv4 spellings.
+func isNumericLikeHost(host string) bool {
+	host = strings.TrimSuffix(host, ".")
+	last := host
+	if i := strings.LastIndexByte(host, '.'); i >= 0 {
+		last = host[i+1:]
+	}
+	if last == "" {
+		return false
+	}
+	if strings.HasPrefix(last, "0x") {
+		return true
+	}
+	for _, r := range last {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isLocalOrPrivateHost(host string, ip net.IP) bool {

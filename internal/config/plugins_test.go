@@ -141,6 +141,12 @@ func TestNormalizePluginRegistryURL(t *testing.T) {
 		"https://example.com/in dex.json",
 		"https://example.com\\@evil.com/index.json",
 		"https://example.com/\x00",
+		"https://[fe80::1%25eth0]/index.json",
+		"http://[fe80::1%25eth0]/index.json",
+		"https://2852039166/index.json",
+		"https://0xa9fea9fe/index.json",
+		"https://0251.0376.0251.0376/index.json",
+		"https://169.254.169.254./index.json",
 		"https://" + strings.Repeat("a", 2100) + ".com/",
 	}
 	for _, in := range bad {

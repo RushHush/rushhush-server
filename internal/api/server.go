@@ -49,8 +49,10 @@ type Server struct {
 	storageSecret string
 	// messageHook and channelHook observe created messages and channel lifecycle
 	// changes for the optional wasm plugin host; nil when disabled.
-	messageHook func(protocol.Message)
-	channelHook func(action, channelID string, data map[string]any)
+	messageHook         func(protocol.Message)
+	channelHook         func(action, channelID string, data map[string]any)
+	pluginRegistryMu    sync.RWMutex
+	pluginRegistryIndex *RoomPluginRegistryIndex
 }
 
 type ctxKeyUser struct{}
@@ -455,6 +457,7 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		TransportMode protocol.TransportMode `json:"transportMode"`
 		P2PMaxPeers   int                    `json:"p2pMaxPeers"`
 		AudioProfile  string                 `json:"audioProfile"`
+		RoomPlugins   json.RawMessage        `json:"roomPlugins"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -467,6 +470,15 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "BAD_REQUEST", "Invalid audioProfile (allowed: low, voice, high, music).")
 		return
+	}
+	roomPlugins := []protocol.RoomPlugin{}
+	if len(req.RoomPlugins) > 0 {
+		validated, rpErr := s.validateRoomPlugins(req.RoomPlugins, req.Kind)
+		if rpErr != nil {
+			writeErrWithDetails(w, http.StatusBadRequest, rpErr.Code, rpErr.Message, rpErr.Details)
+			return
+		}
+		roomPlugins = validated
 	}
 	pwHash := ""
 	if req.Password != "" {
@@ -481,6 +493,7 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 			TransportMode: req.TransportMode,
 			P2PMaxPeers:   req.P2PMaxPeers,
 			AudioProfile:  normAudio,
+			RoomPlugins:   roomPlugins,
 		},
 		PasswordHash: pwHash,
 	})
@@ -488,7 +501,14 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 		return
 	}
-	s.store.AddAuditLog(u.ID, "channel.created", "channel", ch.ID, map[string]any{"name": ch.Name, "mode": ch.TransportMode})
+	auditMeta := map[string]any{"name": ch.Name, "mode": ch.TransportMode}
+	if len(ch.RoomPlugins) > 0 {
+		auditMeta["roomPlugins"] = map[string]any{
+			"before": []string{},
+			"after":  roomPluginRefs(ch.RoomPlugins),
+		}
+	}
+	s.store.AddAuditLog(u.ID, "channel.created", "channel", ch.ID, auditMeta)
 	s.hub.Broadcast("channel.created", map[string]any{"channel": ch})
 	if s.channelHook != nil {
 		s.channelHook("created", ch.ID, map[string]any{"channel": ch})
@@ -508,6 +528,10 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "CHANNEL_NOT_FOUND", "Channel not found.")
 		return
 	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+		return
+	}
 	var req struct {
 		ParentID      json.RawMessage         `json:"parentId"`
 		Name          *string                 `json:"name"`
@@ -517,12 +541,15 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		TransportMode *protocol.TransportMode `json:"transportMode"`
 		P2PMaxPeers   *int                    `json:"p2pMaxPeers"`
 		AudioProfile  *string                 `json:"audioProfile"`
+		RoomPlugins   json.RawMessage         `json:"roomPlugins"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
 	prevMode := cur.TransportMode
 	prevMaxPeers := cur.P2PMaxPeers
+	prevRoomPlugins := cur.RoomPlugins
+	roomPluginsUpdated := false
 
 	if len(req.ParentID) > 0 {
 		raw := strings.TrimSpace(string(req.ParentID))
@@ -607,18 +634,34 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if len(req.RoomPlugins) > 0 {
+		validated, rpErr := s.validateRoomPlugins(req.RoomPlugins, cur.Kind)
+		if rpErr != nil {
+			writeErrWithDetails(w, http.StatusBadRequest, rpErr.Code, rpErr.Message, rpErr.Details)
+			return
+		}
+		cur.RoomPlugins = validated
+		roomPluginsUpdated = true
+	}
 
 	updated, err := s.store.UpdateChannel(cur)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 		return
 	}
-	s.store.AddAuditLog(u.ID, "channel.updated", "channel", updated.ID, map[string]any{
+	auditMeta := map[string]any{
 		"name":         updated.Name,
 		"mode":         updated.TransportMode,
 		"audioProfile": updated.AudioProfile,
 		"hasPassword":  updated.HasPassword,
-	})
+	}
+	if roomPluginsUpdated {
+		auditMeta["roomPlugins"] = map[string]any{
+			"before": roomPluginRefs(prevRoomPlugins),
+			"after":  roomPluginRefs(updated.RoomPlugins),
+		}
+	}
+	s.store.AddAuditLog(u.ID, "channel.updated", "channel", updated.ID, auditMeta)
 	s.hub.Broadcast("channel.updated", map[string]any{"channel": updated})
 	if s.channelHook != nil {
 		s.channelHook("updated", updated.ID, map[string]any{"channel": updated})
@@ -1768,6 +1811,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, protocol.APIError{Code: code, Message: msg})
+}
+
+func writeErrWithDetails(w http.ResponseWriter, status int, code, msg string, details map[string]any) {
+	writeJSON(w, status, protocol.APIError{Code: code, Message: msg, Details: details})
 }
 
 func securityHeaders(next http.Handler) http.Handler {

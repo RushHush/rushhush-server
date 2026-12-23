@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -89,6 +90,55 @@ type AuthResponse struct {
 	Tokens TokenPair `json:"tokens"`
 }
 
+// RoomPluginKindWebExtension is the only plugin kind permitted in Channel.RoomPlugins.
+const RoomPluginKindWebExtension = "web-extension"
+
+// RoomPlugin declares a sandboxed web-extension plugin attached to a channel
+// (specs/plugin-bridge-sdk.md §8, specs/schemas/plugin-room-plugins.schema.json).
+type RoomPlugin struct {
+	ID          string   `json:"id"`
+	Kind        string   `json:"kind"`
+	Version     string   `json:"version"`
+	Permissions []string `json:"permissions,omitempty"`
+	KeyID       string   `json:"keyId,omitempty"`
+	DownloadURL string   `json:"downloadUrl,omitempty"`
+	SHA256      string   `json:"sha256,omitempty"`
+	Size        int64    `json:"size,omitempty"`
+	Note        string   `json:"note,omitempty"`
+}
+
+// MarshalJSON preserves the distinction between omitted Permissions (nil) and
+// an explicitly declared empty permission list ([]string{}), which desktop
+// clients treat differently during declaration-mismatch checks.
+func (p RoomPlugin) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		ID          string    `json:"id"`
+		Kind        string    `json:"kind"`
+		Version     string    `json:"version"`
+		Permissions *[]string `json:"permissions,omitempty"`
+		KeyID       string    `json:"keyId,omitempty"`
+		DownloadURL string    `json:"downloadUrl,omitempty"`
+		SHA256      string    `json:"sha256,omitempty"`
+		Size        int64     `json:"size,omitempty"`
+		Note        string    `json:"note,omitempty"`
+	}
+	w := wire{
+		ID:          p.ID,
+		Kind:        p.Kind,
+		Version:     p.Version,
+		KeyID:       p.KeyID,
+		DownloadURL: p.DownloadURL,
+		SHA256:      p.SHA256,
+		Size:        p.Size,
+		Note:        p.Note,
+	}
+	if p.Permissions != nil {
+		perms := p.Permissions
+		w.Permissions = &perms
+	}
+	return json.Marshal(w)
+}
+
 type Channel struct {
 	ID            string        `json:"id"`
 	ParentID      *string       `json:"parentId"`
@@ -101,6 +151,18 @@ type Channel struct {
 	AudioProfile  string        `json:"audioProfile"` // low | voice | high | music
 	IsTemporary   bool          `json:"isTemporary"`
 	HasPassword   bool          `json:"hasPassword"`
+	RoomPlugins   []RoomPlugin  `json:"roomPlugins"`
+}
+
+// MarshalJSON guarantees RoomPlugins is always serialized as a JSON array ([]
+// when empty, never null) to match OpenAPI Channel.roomPlugins.
+func (c Channel) MarshalJSON() ([]byte, error) {
+	type channelAlias Channel
+	out := channelAlias(c)
+	if out.RoomPlugins == nil {
+		out.RoomPlugins = []RoomPlugin{}
+	}
+	return json.Marshal(out)
 }
 
 type Attachment struct {

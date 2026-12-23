@@ -47,6 +47,10 @@ type Server struct {
 	uploadLimiter *rateLimiter
 	storage       *blobstore.Registry
 	storageSecret string
+	// messageHook and channelHook observe created messages and channel lifecycle
+	// changes for the optional wasm plugin host; nil when disabled.
+	messageHook func(protocol.Message)
+	channelHook func(action, channelID string, data map[string]any)
 }
 
 type ctxKeyUser struct{}
@@ -486,6 +490,9 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	s.store.AddAuditLog(u.ID, "channel.created", "channel", ch.ID, map[string]any{"name": ch.Name, "mode": ch.TransportMode})
 	s.hub.Broadcast("channel.created", map[string]any{"channel": ch})
+	if s.channelHook != nil {
+		s.channelHook("created", ch.ID, map[string]any{"channel": ch})
+	}
 	writeJSON(w, http.StatusCreated, ch)
 }
 
@@ -613,6 +620,9 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		"hasPassword":  updated.HasPassword,
 	})
 	s.hub.Broadcast("channel.updated", map[string]any{"channel": updated})
+	if s.channelHook != nil {
+		s.channelHook("updated", updated.ID, map[string]any{"channel": updated})
+	}
 
 	if updated.Kind == "voice" && (updated.TransportMode != prevMode || updated.P2PMaxPeers != prevMaxPeers) && s.hub.RoomCount(updated.ID) > 0 {
 		s.hub.ApplyTransportDecisions(updated.ID, s.evaluateTransport(updated.ID, "", ""))
@@ -641,6 +651,9 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	s.store.AddAuditLog(u.ID, "channel.deleted", "channel", chID, nil)
 	s.hub.Broadcast("channel.deleted", map[string]any{"channelId": chID})
+	if s.channelHook != nil {
+		s.channelHook("deleted", chID, nil)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -833,6 +846,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.Broadcast("message.created", map[string]any{"message": msg})
+	if s.messageHook != nil {
+		s.messageHook(msg)
+	}
 	writeJSON(w, http.StatusCreated, msg)
 }
 

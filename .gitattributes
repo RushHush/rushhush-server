@@ -1,0 +1,3 @@
+# Fixtures participate byte-for-byte in SHA-256 digests and Ed25519 signatures.
+internal/pluginhost/testdata/plugin-v2/** -text
+internal/pluginhost/testdata/wasm/*.wasm binary

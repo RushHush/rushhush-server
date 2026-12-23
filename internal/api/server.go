@@ -167,6 +167,10 @@ func (s *Server) ServerInfo() protocol.ServerInfo {
 	}
 	gl, _ := s.store.GetGameLanSettings()
 	caps := []string{"voice.opus", "storage.presign"}
+	if s.cfg.SFU.Enabled && s.sfu != nil {
+		// Embedded SFU forwards (sourceUserID, streamKind) screen_video/screen_audio tracks.
+		caps = append(caps, protocol.CapabilityMediaScreen)
+	}
 	if s.cfg.EasyTier.Enabled {
 		caps = append(caps, "mesh.easytier")
 		if gl.Enabled {

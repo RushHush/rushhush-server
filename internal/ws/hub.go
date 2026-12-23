@@ -49,11 +49,16 @@ type Hub struct {
 	clients            map[*client]struct{}
 	userClients        map[string]map[*client]struct{}
 	voiceRooms         map[string]map[string]protocol.VoiceMemberState
-	seq                atomic.Uint64
+	// mediaStreams: channelID -> userID -> streamKind -> published screen stream.
+	mediaStreams map[string]map[string]map[protocol.StreamKind]protocol.MediaStreamState
+	seq          atomic.Uint64
 }
 
 func (h *Hub) AttachSFU(engine *sfu.SFU) {
 	h.sfu = engine
+	if engine != nil {
+		engine.SetStreamHandler(h.handleSFUStreamEvent)
+	}
 }
 
 func (h *Hub) SetTransportEvaluator(fn TransportEvaluator) {
@@ -64,12 +69,13 @@ func (h *Hub) SetTransportEvaluator(fn TransportEvaluator) {
 
 func NewHub(st *store.Store, am *auth.Manager, infoFn func() protocol.ServerInfo) *Hub {
 	return &Hub{
-		store:       st,
-		auth:        am,
-		serverInfo:  infoFn,
-		clients:     make(map[*client]struct{}),
-		userClients: make(map[string]map[*client]struct{}),
-		voiceRooms:  make(map[string]map[string]protocol.VoiceMemberState),
+		store:        st,
+		auth:         am,
+		serverInfo:   infoFn,
+		clients:      make(map[*client]struct{}),
+		userClients:  make(map[string]map[*client]struct{}),
+		voiceRooms:   make(map[string]map[string]protocol.VoiceMemberState),
+		mediaStreams: make(map[string]map[string]map[protocol.StreamKind]protocol.MediaStreamState),
 	}
 }
 
@@ -202,6 +208,7 @@ func (h *Hub) unregister(c *client) {
 			if h.sfu != nil {
 				h.sfu.RemovePeer(chID, c.user.ID)
 			}
+			h.dropUserMedia(chID, c.user.ID)
 			h.Broadcast("voice.member_left", map[string]any{
 				"channelId": chID,
 				"userId":    c.user.ID,
@@ -260,6 +267,8 @@ func (h *Hub) handleMessage(c *client, raw []byte) {
 		}
 		var affected []affectedRoom
 		h.mu.Lock()
+		oldReceiveScreen := c.capabilities[protocol.CapabilityMediaScreen]
+		newReceiveScreen := newCaps[protocol.CapabilityMediaScreen]
 		c.capabilities = newCaps
 		c.supportsP2P = newSupportsP2P
 		for chID, room := range h.voiceRooms {
@@ -279,6 +288,9 @@ func (h *Hub) handleMessage(c *client, raw []byte) {
 
 		for _, item := range affected {
 			h.Broadcast("voice.state_updated", sanitizeVoiceMember(item.state))
+			if h.sfu != nil && oldReceiveScreen != newReceiveScreen {
+				h.sfu.SetReceiveScreen(item.channelID, c.user.ID, newReceiveScreen)
+			}
 			if eval != nil {
 				h.ApplyTransportDecisions(item.channelID, eval(item.channelID, c.user.ID, ""))
 			}
@@ -392,11 +404,12 @@ func (h *Hub) handleMessage(c *client, raw []byte) {
 		}
 		h.mu.RLock()
 		_, inRoom := h.voiceRooms[p.ChannelID][c.user.ID]
+		opts := sfu.PeerOptions{ReceiveScreen: c.capabilities[protocol.CapabilityMediaScreen]}
 		h.mu.RUnlock()
 		if !inRoom {
 			return
 		}
-		if err := h.sfu.HandleOffer(p.ChannelID, c.user.ID, p.SDP); err != nil {
+		if err := h.sfu.HandleOfferWithOptions(p.ChannelID, c.user.ID, p.SDP, opts); err != nil {
 			log.Printf("[ws] sfu.offer failed user=%s ch=%s: %v", c.user.ID, p.ChannelID, err)
 			h.sendToClient(c, "sfu.error", map[string]any{"channelId": p.ChannelID, "message": err.Error()})
 		}
@@ -430,6 +443,24 @@ func (h *Hub) handleMessage(c *client, raw []byte) {
 			return
 		}
 		h.sfu.RemovePeer(p.ChannelID, c.user.ID)
+		h.dropUserMedia(p.ChannelID, c.user.ID)
+	case "media.publish", "media.unpublish":
+		h.handleMediaPublish(c, env.Type, env.Payload)
+	case "media.state":
+		var p struct {
+			ChannelID string `json:"channelId"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || p.ChannelID == "" {
+			return
+		}
+		h.mu.RLock()
+		_, inRoom := h.voiceRooms[p.ChannelID][c.user.ID]
+		h.mu.RUnlock()
+		if !inRoom {
+			h.sendMediaError(c, p.ChannelID, "", "not_in_voice_channel", "join the voice channel before querying media state")
+			return
+		}
+		h.sendToClient(c, "media.state", h.mediaStatePayload(p.ChannelID))
 	}
 }
 
@@ -485,6 +516,7 @@ func (h *Hub) JoinVoice(channelID string, st protocol.VoiceMemberState) {
 		if h.sfu != nil {
 			h.sfu.RemovePeer(ch, st.UserID)
 		}
+		h.dropUserMedia(ch, st.UserID)
 		h.Broadcast("voice.member_left", map[string]any{
 			"channelId": ch,
 			"userId":    st.UserID,
@@ -496,6 +528,7 @@ func (h *Hub) JoinVoice(channelID string, st protocol.VoiceMemberState) {
 		"channelId": channelID,
 		"member":    publicSt,
 	})
+	h.sendMediaStateIfAny(st.UserID, channelID)
 }
 
 func (h *Hub) FindUserVoiceChannel(userID string) (string, bool) {
@@ -538,6 +571,7 @@ func (h *Hub) MoveVoice(fromChannelID, toChannelID, userID string, update func(p
 	if h.sfu != nil {
 		h.sfu.RemovePeer(fromChannelID, userID)
 	}
+	h.dropUserMedia(fromChannelID, userID)
 	h.Broadcast("voice.member_left", map[string]any{
 		"channelId": fromChannelID,
 		"userId":    userID,
@@ -547,6 +581,7 @@ func (h *Hub) MoveVoice(fromChannelID, toChannelID, userID string, update func(p
 		"channelId": toChannelID,
 		"member":    sanitizeVoiceMember(st),
 	})
+	h.sendMediaStateIfAny(userID, toChannelID)
 	return st, true
 }
 
@@ -608,6 +643,7 @@ func (h *Hub) LeaveVoice(channelID, userID, reason string) bool {
 		if h.sfu != nil {
 			h.sfu.RemovePeer(channelID, userID)
 		}
+		h.dropUserMedia(channelID, userID)
 		h.Broadcast("voice.member_left", map[string]any{
 			"channelId": channelID,
 			"userId":    userID,

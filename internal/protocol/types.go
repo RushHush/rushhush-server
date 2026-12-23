@@ -202,6 +202,68 @@ type VoiceMemberState struct {
 	Capabilities     []string        `json:"capabilities,omitempty"`
 }
 
+// StreamKind identifies one logical media stream a voice member publishes
+// through the embedded SFU. Forwarded tracks are keyed by
+// (sourceUserID, StreamKind). Legacy single-track voice clients only ever
+// publish StreamKindAudio, which is also the default whenever nothing else can
+// be inferred from a track.
+type StreamKind string
+
+const (
+	// StreamKindAudio is the member's microphone Opus track (legacy default).
+	StreamKindAudio StreamKind = "audio"
+	// StreamKindScreenVideo is a screen-share video track (VP8/H264 passthrough).
+	StreamKindScreenVideo StreamKind = "screen_video"
+	// StreamKindScreenAudio is the system/application audio captured alongside a screen share.
+	StreamKindScreenAudio StreamKind = "screen_audio"
+)
+
+// CapabilityMediaScreen is advertised by the server when its SFU can forward
+// screen_video/screen_audio streams, and by clients (auth.hello /
+// session.capabilities_update) that want to RECEIVE those streams. Clients that
+// do not advertise it are never offered screen tracks, so legacy audio-only
+// SDP stays unchanged.
+const CapabilityMediaScreen = "media.screen"
+
+// ParseStreamKind validates and normalizes a wire streamKind value.
+func ParseStreamKind(raw string) (StreamKind, bool) {
+	switch k := StreamKind(strings.ToLower(strings.TrimSpace(raw))); k {
+	case StreamKindAudio, StreamKindScreenVideo, StreamKindScreenAudio:
+		return k, true
+	default:
+		return "", false
+	}
+}
+
+// IsScreen reports whether k belongs to a screen share (screen_video or screen_audio).
+func (k StreamKind) IsScreen() bool {
+	return k == StreamKindScreenVideo || k == StreamKindScreenAudio
+}
+
+// IsAudio reports whether k carries audio (audio or screen_audio).
+func (k StreamKind) IsAudio() bool {
+	return k == StreamKindAudio || k == StreamKindScreenAudio
+}
+
+// MediaStreamState describes one published stream in a voice room, as carried
+// by the `media.state` WebSocket event.
+type MediaStreamState struct {
+	UserID     string     `json:"userId"`
+	StreamKind StreamKind `json:"streamKind"`
+	// TrackID / StreamID are the identifiers subscribers see on the SFU-forwarded
+	// track (MediaStreamTrack.id / msid stream id), e.g. "screen_video-<userId>"
+	// and "screen-<userId>".
+	TrackID  string `json:"trackId"`
+	StreamID string `json:"streamId"`
+	// SourceTrackID is the publisher's local track id as announced in media.publish.
+	SourceTrackID string `json:"sourceTrackId,omitempty"`
+	// Codec is the negotiated MIME type once RTP is flowing (e.g. "video/VP8").
+	Codec string `json:"codec,omitempty"`
+	// Forwarding is true once the SFU receives live RTP for this stream.
+	Forwarding bool  `json:"forwarding"`
+	StartedAt  int64 `json:"startedAt"`
+}
+
 // NormalizeCapabilities trims, lowercases, drops empties, and deduplicates
 // capability identifiers while preserving first-seen order.
 func NormalizeCapabilities(caps []string) []string {

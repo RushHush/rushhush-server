@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"fmt"
 	"log"
 	"strings"
@@ -22,7 +21,7 @@ func initWasmPluginHost(ctx context.Context, cfg config.Config, srv *api.Server)
 		return nil, nil
 	}
 
-	trusted := map[string]ed25519.PublicKey{}
+	trusted := pluginhost.OfficialTrustedKeys()
 	for _, raw := range append(append([]string(nil), cfg.Plugins.TrustedPublicKeys...), cfg.WasmPlugins.TrustedPublicKeys...) {
 		if strings.TrimSpace(raw) == "" {
 			continue
@@ -34,7 +33,7 @@ func initWasmPluginHost(ctx context.Context, cfg config.Config, srv *api.Server)
 		trusted[kid] = pub
 	}
 
-	revoked := map[string]bool{}
+	revoked := pluginhost.OfficialRevokedKeys()
 	for _, raw := range cfg.WasmPlugins.RevokedKeyIDs {
 		kid := strings.TrimSpace(raw)
 		if kid == "" {

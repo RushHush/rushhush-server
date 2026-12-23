@@ -144,10 +144,10 @@ func TestRoomPluginsMigrateLegacyDB(t *testing.T) {
 		t.Fatalf("omitted permissions should remain nil, got %#v", reloaded.RoomPlugins[2].Permissions)
 	}
 
-	// Defense-in-depth: out-of-band tampered non-web-extension row is filtered out,
-	// and corrupt JSON degrades cleanly to [].
+	// Defense-in-depth: out-of-band tampered non-web-extension or incomplete
+	// rows are filtered out, and corrupt JSON degrades cleanly to [].
 	if _, err := st.db.Exec(`UPDATE channels SET room_plugins_json = ? WHERE id = 'ch_legacy_voice'`,
-		`[{"id":"evil.sidecar","kind":"sidecar","version":"1.0.0"},{"id":"community.ok","kind":"web-extension","version":"1.0.0"}]`); err != nil {
+		`[{"id":"evil.sidecar","kind":"sidecar","version":"1.0.0"},{"id":"","kind":"web-extension","version":"1.0.0"},{"id":"community.ok","kind":"web-extension","version":"1.0.0"}]`); err != nil {
 		t.Fatal(err)
 	}
 	filtered, err := st.GetChannel("ch_legacy_voice")

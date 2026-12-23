@@ -608,7 +608,7 @@ func (s *Store) ListChannels() ([]protocol.Channel, error) {
 		var parent sql.NullString
 		var pwHash string
 		var isTemp int
-		var roomPluginsJSON string
+		var roomPluginsJSON sql.NullString
 		if err := rows.Scan(&c.ID, &parent, &c.Name, &c.Kind, &c.UserLimit, &pwHash, &c.Position, &c.TransportMode, &c.P2PMaxPeers, &c.AudioProfile, &isTemp, &roomPluginsJSON); err != nil {
 			return nil, err
 		}
@@ -618,7 +618,7 @@ func (s *Store) ListChannels() ([]protocol.Channel, error) {
 		}
 		c.HasPassword = pwHash != ""
 		c.IsTemporary = isTemp != 0
-		c.RoomPlugins = decodeRoomPlugins(roomPluginsJSON)
+		c.RoomPlugins = decodeRoomPlugins(roomPluginsJSON.String)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -628,7 +628,7 @@ func (s *Store) GetChannel(channelID string) (ChannelRecord, error) {
 	var cr ChannelRecord
 	var parent sql.NullString
 	var isTemp int
-	var roomPluginsJSON string
+	var roomPluginsJSON sql.NullString
 	err := s.db.QueryRow(`SELECT id, parent_id, name, kind, user_limit, password_hash, position, transport_mode, p2p_max_peers, audio_profile, is_temporary, room_plugins_json FROM channels WHERE id = ?`, channelID).
 		Scan(&cr.ID, &parent, &cr.Name, &cr.Kind, &cr.UserLimit, &cr.PasswordHash, &cr.Position, &cr.TransportMode, &cr.P2PMaxPeers, &cr.AudioProfile, &isTemp, &roomPluginsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -643,7 +643,7 @@ func (s *Store) GetChannel(channelID string) (ChannelRecord, error) {
 	}
 	cr.HasPassword = cr.PasswordHash != ""
 	cr.IsTemporary = isTemp != 0
-	cr.RoomPlugins = decodeRoomPlugins(roomPluginsJSON)
+	cr.RoomPlugins = decodeRoomPlugins(roomPluginsJSON.String)
 	return cr, nil
 }
 
@@ -1088,9 +1088,9 @@ func decodeRoomPlugins(raw string) []protocol.RoomPlugin {
 	}
 	out := make([]protocol.RoomPlugin, 0, len(parsed))
 	for _, p := range parsed {
-		// Defense-in-depth: never emit non-web-extension declarations even if
-		// the SQLite database was modified out-of-band.
-		if p.Kind != protocol.RoomPluginKindWebExtension {
+		// Defense-in-depth: never emit non-web-extension or incomplete
+		// declarations even if the SQLite database was modified out-of-band.
+		if p.Kind != protocol.RoomPluginKindWebExtension || p.ID == "" || p.Version == "" {
 			continue
 		}
 		out = append(out, p)

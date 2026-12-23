@@ -612,6 +612,15 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		}
 		cur.AudioProfile = norm
 	}
+	if len(req.RoomPlugins) > 0 {
+		validated, rpErr := s.validateRoomPlugins(req.RoomPlugins, cur.Kind)
+		if rpErr != nil {
+			writeErrWithDetails(w, http.StatusBadRequest, rpErr.Code, rpErr.Message, rpErr.Details)
+			return
+		}
+		cur.RoomPlugins = validated
+		roomPluginsUpdated = true
+	}
 	if len(req.Password) > 0 {
 		raw := strings.TrimSpace(string(req.Password))
 		if raw == "null" {
@@ -633,15 +642,6 @@ func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
 				cur.PasswordHash = pwHash
 			}
 		}
-	}
-	if len(req.RoomPlugins) > 0 {
-		validated, rpErr := s.validateRoomPlugins(req.RoomPlugins, cur.Kind)
-		if rpErr != nil {
-			writeErrWithDetails(w, http.StatusBadRequest, rpErr.Code, rpErr.Message, rpErr.Details)
-			return
-		}
-		cur.RoomPlugins = validated
-		roomPluginsUpdated = true
 	}
 
 	updated, err := s.store.UpdateChannel(cur)

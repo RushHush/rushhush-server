@@ -585,6 +585,42 @@ func TestRoomPluginsFixturesAndNegativeCases(t *testing.T) {
 			wantDetails: map[string]any{"index": 0, "field": "downloadUrl"},
 		},
 		{
+			name:        "ipv6-link-local-download",
+			roomPlugins: `[{"id":"community.soundboard","kind":"web-extension","version":"0.1.0","downloadUrl":"https://[fe80::1]/a.rhplugin","sha256":"` + rpTestSHA256 + `","size":10}]`,
+			wantCode:    api.ErrCodePluginRoomPluginsInvalid,
+			wantDetails: map[string]any{"index": 0, "field": "downloadUrl"},
+		},
+		{
+			name:        "ipv4-mapped-link-local-download",
+			roomPlugins: `[{"id":"community.soundboard","kind":"web-extension","version":"0.1.0","downloadUrl":"https://[::ffff:169.254.169.254]/a.rhplugin","sha256":"` + rpTestSHA256 + `","size":10}]`,
+			wantCode:    api.ErrCodePluginRoomPluginsInvalid,
+			wantDetails: map[string]any{"index": 0, "field": "downloadUrl"},
+		},
+		{
+			name:        "decimal-ip-download",
+			roomPlugins: `[{"id":"community.soundboard","kind":"web-extension","version":"0.1.0","downloadUrl":"https://2852039166/a.rhplugin","sha256":"` + rpTestSHA256 + `","size":10}]`,
+			wantCode:    api.ErrCodePluginRoomPluginsInvalid,
+			wantDetails: map[string]any{"index": 0, "field": "downloadUrl"},
+		},
+		{
+			name:        "port-out-of-range-download",
+			roomPlugins: `[{"id":"community.soundboard","kind":"web-extension","version":"0.1.0","downloadUrl":"https://plugins.example.com:65536/a.rhplugin","sha256":"` + rpTestSHA256 + `","size":10}]`,
+			wantCode:    api.ErrCodePluginRoomPluginsInvalid,
+			wantDetails: map[string]any{"index": 0, "field": "downloadUrl"},
+		},
+		{
+			name:        "port-zero-download",
+			roomPlugins: `[{"id":"community.soundboard","kind":"web-extension","version":"0.1.0","downloadUrl":"https://plugins.example.com:0/a.rhplugin","sha256":"` + rpTestSHA256 + `","size":10}]`,
+			wantCode:    api.ErrCodePluginRoomPluginsInvalid,
+			wantDetails: map[string]any{"index": 0, "field": "downloadUrl"},
+		},
+		{
+			name:        "c1-control-char-download",
+			roomPlugins: `[{"id":"community.soundboard","kind":"web-extension","version":"0.1.0","downloadUrl":"/plugins/a\u0090.rhplugin","sha256":"` + rpTestSHA256 + `","size":10}]`,
+			wantCode:    api.ErrCodePluginRoomPluginsInvalid,
+			wantDetails: map[string]any{"index": 0, "field": "downloadUrl"},
+		},
+		{
 			name:        "leading-space-download",
 			roomPlugins: `[{"id":"community.soundboard","kind":"web-extension","version":"0.1.0","downloadUrl":" https://plugins.example.com/a.rhplugin","sha256":"` + rpTestSHA256 + `","size":10}]`,
 			wantCode:    api.ErrCodePluginRoomPluginsInvalid,
@@ -788,6 +824,7 @@ func TestRoomPluginsRegistryCacheRules5To7(t *testing.T) {
 				Kind:      "sidecar",
 				Platforms: []string{"desktop"},
 				KeyID:     rpTestKeyID,
+				Yanked:    true,
 			},
 			{
 				ID:        "community.multi-platform",

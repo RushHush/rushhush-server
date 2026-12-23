@@ -528,7 +528,7 @@ func isValidRoomPluginDownloadURL(raw string) bool {
 		return false
 	}
 	for _, r := range raw {
-		if r < 0x21 || r == 0x7f || r == '\\' || r == '#' || unicode.IsSpace(r) {
+		if r < 0x21 || r == 0x7f || r == '\\' || r == '#' || unicode.IsSpace(r) || unicode.IsControl(r) {
 			return false
 		}
 	}
@@ -585,14 +585,9 @@ func ValidateRoomPluginsAgainstIndex(entries []protocol.RoomPlugin, idx *RoomPlu
 				Details: map[string]any{"index": i, "field": field},
 			}
 		}
-		if regEntry.Yanked {
-			return &RoomPluginsError{
-				Code:    ErrCodePluginRoomPluginsInvalid,
-				Message: fmt.Sprintf("plugin %s@%s has been yanked in plugin registry", e.ID, e.Version),
-				Details: map[string]any{"index": i, "field": "version"},
-			}
-		}
-		// Rule 6: registry entry kind MUST be web-extension and platforms MUST be ["desktop"].
+		// Rule 6 (check ahead of yanked so forbidden kinds in the registry always
+		// return PLUGIN_ROOM_KIND_FORBIDDEN): kind MUST be web-extension and
+		// platforms MUST be ["desktop"].
 		if regEntry.Kind != protocol.RoomPluginKindWebExtension {
 			return &RoomPluginsError{
 				Code:    ErrCodePluginRoomKindForbidden,
@@ -605,6 +600,13 @@ func ValidateRoomPluginsAgainstIndex(entries []protocol.RoomPlugin, idx *RoomPlu
 				Code:    ErrCodePluginRoomKindForbidden,
 				Message: "registry web-extension plugin must target desktop platform only",
 				Details: map[string]any{"index": i, "field": "platforms"},
+			}
+		}
+		if regEntry.Yanked {
+			return &RoomPluginsError{
+				Code:    ErrCodePluginRoomPluginsInvalid,
+				Message: fmt.Sprintf("plugin %s@%s has been yanked in plugin registry", e.ID, e.Version),
+				Details: map[string]any{"index": i, "field": "version"},
 			}
 		}
 		// Rule 7: declared keyId / permissions MUST match the registry entry.

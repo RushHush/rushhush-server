@@ -133,9 +133,10 @@ type SFU struct {
 }
 
 type sfuRoom struct {
-	id           string
-	peers        map[string]*sfuPeer
-	lastSpeakers string
+	id             string
+	peers          map[string]*sfuPeer
+	virtualSources map[string]*VirtualAudioTrack
+	lastSpeakers   string
 }
 
 // publishedTrack is a screen stream received from a source peer.
@@ -322,13 +323,21 @@ func (s *SFU) Close() error {
 		close(s.stopCh)
 		s.mu.Lock()
 		var toClose []*sfuPeer
+		var toCloseVirtual []*VirtualAudioTrack
 		for _, r := range s.rooms {
 			for _, p := range r.peers {
 				toClose = append(toClose, p)
 			}
+			for _, vs := range r.virtualSources {
+				toCloseVirtual = append(toCloseVirtual, vs)
+			}
 		}
 		s.rooms = make(map[string]*sfuRoom)
 		s.mu.Unlock()
+		for _, vs := range toCloseVirtual {
+			vs.closed.Store(true)
+			vs.speakingUntilMs.Store(0)
+		}
 		for _, p := range toClose {
 			p.closed.Store(true)
 			_ = p.pc.Close()
@@ -374,6 +383,10 @@ func (s *SFU) HandleOfferWithOptions(channelID, userID, sdp string, opts PeerOpt
 	if room == nil {
 		room = &sfuRoom{id: channelID, peers: make(map[string]*sfuPeer)}
 		s.rooms[channelID] = room
+	}
+	if vs := room.virtualSources[userID]; vs != nil && !vs.closed.Load() {
+		s.mu.Unlock()
+		return fmt.Errorf("userId %q is reserved by an active virtual audio source", userID)
 	}
 	existing := room.peers[userID]
 	s.mu.Unlock()
@@ -626,10 +639,26 @@ func (s *SFU) HandleCandidate(channelID, userID string, cand webrtc.ICECandidate
 // server-muted member cannot bypass moderation through screen-share audio).
 // "screen_video" is not affected.
 func (s *SFU) SetServerMuted(channelID, userID string, muted bool) {
-	if peer := s.getPeer(channelID, userID); peer != nil {
+	s.mu.RLock()
+	room := s.rooms[channelID]
+	var peer *sfuPeer
+	var vs *VirtualAudioTrack
+	if room != nil {
+		peer = room.peers[userID]
+		vs = room.virtualSources[userID]
+	}
+	s.mu.RUnlock()
+	if peer != nil {
 		peer.serverMuted.Store(muted)
 		if muted {
 			peer.speakingUntilMs.Store(0)
+		}
+		return
+	}
+	if vs != nil {
+		vs.serverMuted.Store(muted)
+		if muted {
+			vs.speakingUntilMs.Store(0)
 		}
 	}
 }
@@ -752,7 +781,7 @@ func (s *SFU) removePeerInternal(channelID, userID string, target *sfuPeer) {
 	for _, p := range room.peers {
 		others = append(others, p)
 	}
-	if len(room.peers) == 0 {
+	if len(room.peers) == 0 && len(room.virtualSources) == 0 {
 		delete(s.rooms, channelID)
 	}
 	s.mu.Unlock()
@@ -820,6 +849,14 @@ func (s *SFU) collectSpecs(dst *sfuPeer, includeAudio bool) []senderSpec {
 				}
 			}
 			other.mu.Unlock()
+		}
+	}
+	if includeAudio {
+		for srcID, vs := range room.virtualSources {
+			if srcID == dst.userID || vs.closed.Load() {
+				continue
+			}
+			specs = append(specs, legacyAudioSpec(srcID))
 		}
 	}
 	return specs
@@ -1196,6 +1233,11 @@ func (s *SFU) speakerLoop() {
 				var ids []string
 				for uid, p := range room.peers {
 					if !p.serverMuted.Load() && p.speakingUntilMs.Load() > now {
+						ids = append(ids, uid)
+					}
+				}
+				for uid, vs := range room.virtualSources {
+					if !vs.closed.Load() && !vs.serverMuted.Load() && vs.speakingUntilMs.Load() > now {
 						ids = append(ids, uid)
 					}
 				}

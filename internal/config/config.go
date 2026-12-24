@@ -30,6 +30,21 @@ type Config struct {
 	// WasmPlugins configures the server-side wazero plugin host (Plugin V2 Phase 2A).
 	// Disabled by default: no plugin is loaded and nothing changes at runtime.
 	WasmPlugins WasmPluginsConfig `json:"wasm_plugins" yaml:"wasm_plugins"`
+	// MusicBot configures the optional rushhush-plugin-music-bot sidecar runtime
+	// attached to the embedded SFU via a strictly loopback-only bridge.
+	// Disabled by default.
+	MusicBot MusicBotConfig `json:"music_bot" yaml:"music_bot"`
+}
+
+// MusicBotConfig configures the optional rushhush-plugin-music-bot sidecar process.
+type MusicBotConfig struct {
+	Enabled        bool     `json:"enabled" yaml:"enabled"`
+	BinaryPath     string   `json:"binary_path" yaml:"binary_path"`
+	SourceUserID   string   `json:"source_user_id" yaml:"source_user_id"`
+	MaxSessions    int      `json:"max_sessions" yaml:"max_sessions"`
+	MaxFileBytes   int64    `json:"max_file_bytes" yaml:"max_file_bytes"`
+	AllowLocalDirs []string `json:"allow_local_dirs" yaml:"allow_local_dirs"`
+	FFmpegPath     string   `json:"ffmpeg_path" yaml:"ffmpeg_path"`
 }
 
 // WasmPluginsConfig configures internal/pluginhost.
@@ -260,6 +275,13 @@ func Default() Config {
 		Logging: LoggingConfig{
 			Level:  "info",
 			Format: "text",
+		},
+		MusicBot: MusicBotConfig{
+			Enabled:        false,
+			SourceUserID:   "bot:music",
+			MaxSessions:    8,
+			MaxFileBytes:   64 << 20, // 64 MiB
+			AllowLocalDirs: []string{},
 		},
 	}
 }

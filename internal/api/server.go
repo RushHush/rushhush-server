@@ -47,12 +47,15 @@ type Server struct {
 	uploadLimiter *rateLimiter
 	storage       *blobstore.Registry
 	storageSecret string
-	// messageHook and channelHook observe created messages and channel lifecycle
-	// changes for the optional wasm plugin host; nil when disabled.
+	// messageHook / messageHooks and channelHook observe created messages and
+	// channel lifecycle changes for optional plugin runtimes; empty when disabled.
+	hookMu              sync.RWMutex
 	messageHook         func(protocol.Message)
+	messageHooks        []func(protocol.Message)
 	channelHook         func(action, channelID string, data map[string]any)
 	pluginRegistryMu    sync.RWMutex
 	pluginRegistryIndex *RoomPluginRegistryIndex
+	pluginAdmin         PluginAdmin
 }
 
 type ctxKeyUser struct{}
@@ -153,6 +156,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/backup", s.requireAdmin(s.handleAdminBackup))
 	mux.HandleFunc("GET /api/v1/admin/upstream", s.requireAdmin(s.handleCheckUpstreams))
 	mux.HandleFunc("POST /api/v1/admin/upstream/update", s.requireAdmin(s.handleUpdateUpstreams))
+	mux.HandleFunc("GET /api/v1/admin/plugins", s.requireAdmin(s.handleAdminListPlugins))
+	mux.HandleFunc("POST /api/v1/admin/plugins/install", s.requireAdmin(s.handleAdminInstallPlugin))
+	mux.HandleFunc("POST /api/v1/admin/plugins/{id}/enable", s.requireAdmin(s.handleAdminEnablePlugin))
+	mux.HandleFunc("POST /api/v1/admin/plugins/{id}/disable", s.requireAdmin(s.handleAdminDisablePlugin))
+	mux.HandleFunc("DELETE /api/v1/admin/plugins/{id}", s.requireAdmin(s.handleAdminRemovePlugin))
 
 	mux.HandleFunc("GET /ws", s.hub.HandleWS)
 	mux.Handle("/", webui.Handler())
@@ -871,9 +879,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.Broadcast("message.created", map[string]any{"message": msg})
-	if s.messageHook != nil {
-		s.messageHook(msg)
-	}
+	s.dispatchMessageHooks(msg)
 	writeJSON(w, http.StatusCreated, msg)
 }
 

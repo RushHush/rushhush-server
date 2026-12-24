@@ -155,6 +155,7 @@ func TestAuthVoiceMeshAndModerationFlow(t *testing.T) {
 	}
 
 	// 5. Native desktop joins ch_squad and gets EasyTier P2P ticket.
+	// 5. Native desktop joins ch_squad without Game LAN -> starts on SFU (no separate voice meshTicket).
 	resp, raw = doJSON(t, "POST", ts.URL+"/api/v1/channels/ch_squad/join", aliceAuth.Tokens.AccessToken, map[string]any{
 		"capabilities": map[string]any{"supportsEasyTierP2p": true, "platform": "desktop"},
 	})
@@ -163,11 +164,8 @@ func TestAuthVoiceMeshAndModerationFlow(t *testing.T) {
 	}
 	var joinResp protocol.JoinChannelResponse
 	_ = json.Unmarshal(raw, &joinResp)
-	if joinResp.InitialTransport != protocol.ActiveP2PDirect || joinResp.MeshTicket == nil {
-		t.Fatalf("expected p2p_direct with meshTicket, got %+v", joinResp)
-	}
-	if !joinResp.MeshTicket.PrivateMode || !strings.HasPrefix(joinResp.MeshTicket.NetworkName, "rh-stest1234567-") {
-		t.Fatalf("unexpected meshTicket: %+v", joinResp.MeshTicket)
+	if joinResp.InitialTransport != protocol.ActiveSFU || joinResp.MeshTicket != nil {
+		t.Fatalf("expected sfu without separate voice meshTicket before Game LAN, got %+v", joinResp)
 	}
 
 	// 6. Member can request Game LAN ticket; Guest is denied.
@@ -177,8 +175,8 @@ func TestAuthVoiceMeshAndModerationFlow(t *testing.T) {
 	}
 	var gameTicket protocol.MeshTicket
 	_ = json.Unmarshal(raw, &gameTicket)
-	if !strings.HasPrefix(gameTicket.NetworkName, "rhg-stest1234567-") {
-		t.Fatalf("expected rhg- isolated network name, got %s", gameTicket.NetworkName)
+	if !strings.HasPrefix(gameTicket.NetworkName, "rhg-stest1234567-") || gameTicket.AudioPort != 19100 {
+		t.Fatalf("expected rhg- isolated network name with audioPort=19100, got %+v", gameTicket)
 	}
 
 	resp, raw = doJSON(t, "POST", ts.URL+"/api/v1/auth/guest", "", map[string]any{"displayName": "GuestBob", "platform": "web"})
@@ -222,11 +220,8 @@ func TestAuthVoiceMeshAndModerationFlow(t *testing.T) {
 	})
 	var joinAfter protocol.JoinChannelResponse
 	_ = json.Unmarshal(raw, &joinAfter)
-	if joinAfter.MeshTicket.KeyRevision <= joinResp.MeshTicket.KeyRevision {
-		t.Fatalf("expected rotated keyRevision > %d, got %d", joinResp.MeshTicket.KeyRevision, joinAfter.MeshTicket.KeyRevision)
-	}
-	if joinAfter.MeshTicket.NetworkSecret == joinResp.MeshTicket.NetworkSecret {
-		t.Fatalf("expected new mesh networkSecret after kick")
+	if joinAfter.InitialTransport != protocol.ActiveSFU || joinAfter.MeshTicket != nil {
+		t.Fatalf("expected sfu without separate voice ticket after kick, got %+v", joinAfter)
 	}
 
 	// 9. Admin audit logs contain kick & rotation.
@@ -262,8 +257,8 @@ func TestAuthVoiceMeshAndModerationFlow(t *testing.T) {
 	if secJoin.RTC.URL != "builtin://pion" {
 		t.Fatalf("expected builtin://pion rtc.url, got %q", secJoin.RTC.URL)
 	}
-	if secJoin.InitialTransport != protocol.ActiveP2PDirect {
-		t.Fatalf("expected p2p_direct on password channel, got %s", secJoin.InitialTransport)
+	if secJoin.InitialTransport != protocol.ActiveSFU {
+		t.Fatalf("expected sfu on password channel before Game LAN, got %s", secJoin.InitialTransport)
 	}
 
 	// 12. Readyz reports embedded sfu up.
@@ -412,9 +407,29 @@ func TestMoveAndRequestTransportWS(t *testing.T) {
 		t.Fatalf("expected moderation.move in audit logs: %s", auditRaw)
 	}
 
-	// Bob toggles privacyRelayOnly via voice.request_transport -> p2p_relayed + hidden IP.
+	// Bob reports active Game LAN on ch_squad -> upgrades to p2p_direct.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	lanOn, _ := json.Marshal(map[string]any{
+		"id":   "lan1",
+		"type": "game_lan.status",
+		"payload": map[string]any{
+			"active":      true,
+			"channelId":   "ch_squad",
+			"networkName": "rhg-test-ch_squad",
+			"virtualIpv4": "10.144.20.2/24",
+			"audioPort":   19100,
+		},
+	})
+	if err := bobWS.Write(ctx, websocket.MessageText, lanOn); err != nil {
+		t.Fatalf("ws write game_lan.status: %v", err)
+	}
+	swLan := waitForWSEvent(t, bobWS, "transport.switch")
+	if !strings.Contains(string(swLan.Payload), `"targetTransport":"p2p_direct"`) {
+		t.Fatalf("expected p2p_direct after Game LAN active, got %s", swLan.Payload)
+	}
+
+	// Bob toggles privacyRelayOnly via voice.request_transport -> falls back to sfu (no P2P IP exposure).
 	reqRelay, _ := json.Marshal(map[string]any{
 		"id":   "rt1",
 		"type": "voice.request_transport",
@@ -427,8 +442,8 @@ func TestMoveAndRequestTransportWS(t *testing.T) {
 		t.Fatalf("ws write request_transport: %v", err)
 	}
 	sw1 := waitForWSEvent(t, bobWS, "transport.switch")
-	if !strings.Contains(string(sw1.Payload), `"targetTransport":"p2p_relayed"`) {
-		t.Fatalf("expected p2p_relayed switch, got %s", sw1.Payload)
+	if !strings.Contains(string(sw1.Payload), `"targetTransport":"sfu"`) {
+		t.Fatalf("expected sfu switch on privacyRelayOnly, got %s", sw1.Payload)
 	}
 
 	// Bob switches to server/SFU explicitly.
@@ -772,7 +787,7 @@ func TestAdminChannelConfigUpdateAndDelete(t *testing.T) {
 		t.Fatalf("null should clear password: status=%d %+v", resp.StatusCode, ch)
 	}
 
-	// Connect guest via WS & join voice channel (gets p2p_direct).
+	// Connect guest via WS, join voice channel, and report Game LAN active (upgrades to p2p_direct).
 	guestWS := wsConnectAndAuth(t, ts.URL, guestAuth.Tokens.AccessToken, true)
 	defer guestWS.Close(websocket.StatusNormalClosure, "")
 	resp, raw = doJSON(t, "POST", ts.URL+"/api/v1/channels/"+ch.ID+"/join", guestAuth.Tokens.AccessToken, map[string]any{
@@ -782,6 +797,24 @@ func TestAdminChannelConfigUpdateAndDelete(t *testing.T) {
 		t.Fatalf("expected 200 join channel, got %d: %s", resp.StatusCode, raw)
 	}
 	_ = waitForWSEvent(t, guestWS, "voice.member_joined")
+	lanCtx, lanCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	lanMsg, _ := json.Marshal(map[string]any{
+		"id":   "lan-cfg",
+		"type": "game_lan.status",
+		"payload": map[string]any{
+			"active":      true,
+			"channelId":   ch.ID,
+			"networkName": "rhg-test-" + ch.ID,
+			"virtualIpv4": "10.144.20.9/24",
+			"audioPort":   19100,
+		},
+	})
+	if err := guestWS.Write(lanCtx, websocket.MessageText, lanMsg); err != nil {
+		lanCancel()
+		t.Fatalf("ws write game_lan.status: %v", err)
+	}
+	lanCancel()
+	_ = waitForWSEvent(t, guestWS, "transport.switch")
 
 	// Switching transportMode to server broadcasts channel.updated AND transport.switch to SFU.
 	resp, _ = doJSON(t, "PATCH", ts.URL+"/api/v1/channels/"+ch.ID, ownerAuth.Tokens.AccessToken, map[string]any{"transportMode": "server"})
@@ -1142,7 +1175,7 @@ func TestCapabilityNegotiationAndHotToggle(t *testing.T) {
 	})
 	_ = waitForWSEvent(t, aliceWS, "session.snapshot")
 
-	// Alice joins ch_squad with features: ["mesh.easytier"] and supportsEasyTierP2p omitted -> p2p_direct.
+	// Alice joins ch_squad with features: ["mesh.easytier"] (no Game LAN yet) -> starts on SFU.
 	resp, raw = doJSON(t, "POST", ts.URL+"/api/v1/channels/ch_squad/join", aliceAuth.Tokens.AccessToken, map[string]any{
 		"capabilities": map[string]any{
 			"platform": "desktop",
@@ -1154,8 +1187,8 @@ func TestCapabilityNegotiationAndHotToggle(t *testing.T) {
 	}
 	var aliceJoin protocol.JoinChannelResponse
 	_ = json.Unmarshal(raw, &aliceJoin)
-	if aliceJoin.InitialTransport != protocol.ActiveP2PDirect || aliceJoin.MeshTicket == nil {
-		t.Fatalf("expected alice p2p_direct with meshTicket via features, got %+v", aliceJoin)
+	if aliceJoin.InitialTransport != protocol.ActiveSFU || aliceJoin.MeshTicket != nil {
+		t.Fatalf("expected alice sfu before Game LAN, got %+v", aliceJoin)
 	}
 	joinedEv := waitForWSEvent(t, aliceWS, "voice.member_joined")
 	var joinedPayload struct {
@@ -1167,6 +1200,24 @@ func TestCapabilityNegotiationAndHotToggle(t *testing.T) {
 	if !joinedPayload.Member.SupportsP2P || len(joinedPayload.Member.Capabilities) != 2 || !protocol.HasCapability(joinedPayload.Member.Capabilities, "mesh.easytier") {
 		t.Fatalf("expected deduplicated member capabilities with supportsP2p=true, got %+v", joinedPayload.Member)
 	}
+
+	// Alice reports Game LAN active on ch_squad -> upgrades to p2p_direct.
+	writeWS(aliceWS, map[string]any{
+		"id":   "lan-on",
+		"type": "game_lan.status",
+		"payload": map[string]any{
+			"active":      true,
+			"channelId":   "ch_squad",
+			"networkName": "rhg-test-ch_squad",
+			"virtualIpv4": "10.144.20.2/24",
+			"audioPort":   19100,
+		},
+	})
+	swLanOn := waitForWSEvent(t, aliceWS, "transport.switch")
+	if !strings.Contains(string(swLanOn.Payload), `"targetTransport":"p2p_direct"`) {
+		t.Fatalf("expected transport.switch to p2p_direct after Game LAN active, got %s", swLanOn.Payload)
+	}
+	_ = waitForWSEvent(t, aliceWS, "voice.state_updated")
 
 	// Bob joins ch_lobby with features: [] -> sfu fallback.
 	resp, raw = doJSON(t, "POST", ts.URL+"/api/v1/channels/ch_lobby/join", bobAuth.Tokens.AccessToken, map[string]any{
@@ -1214,7 +1265,7 @@ func TestCapabilityNegotiationAndHotToggle(t *testing.T) {
 		t.Fatalf("expected activeTransport=sfu and supportsP2p=false after switch, got %+v", stateOffApplied)
 	}
 
-	// Re-enabling mesh.easytier mid-call updates VoiceMemberState & restores p2p_direct.
+	// Re-enabling mesh.easytier mid-call (Game LAN still active on ch_squad) restores p2p_direct.
 	writeWS(aliceWS, map[string]any{
 		"id":   "cap-on",
 		"type": "session.capabilities_update",
@@ -1233,5 +1284,37 @@ func TestCapabilityNegotiationAndHotToggle(t *testing.T) {
 	swOn := waitForWSEvent(t, aliceWS, "transport.switch")
 	if !strings.Contains(string(swOn.Payload), `"targetTransport":"p2p_direct"`) {
 		t.Fatalf("expected transport.switch to p2p_direct on capability re-enable, got %s", swOn.Payload)
+	}
+
+	// Leaving voice does NOT clear Alice's Game LAN session; re-joining ch_squad immediately restores p2p_direct.
+	resp, _ = doJSON(t, "POST", ts.URL+"/api/v1/channels/ch_squad/leave", aliceAuth.Tokens.AccessToken, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 leave, got %d", resp.StatusCode)
+	}
+	resp, raw = doJSON(t, "POST", ts.URL+"/api/v1/channels/ch_squad/join", aliceAuth.Tokens.AccessToken, map[string]any{
+		"capabilities": map[string]any{"supportsEasyTierP2p": true, "platform": "desktop"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-join failed: %d %s", resp.StatusCode, raw)
+	}
+	var rejoin protocol.JoinChannelResponse
+	_ = json.Unmarshal(raw, &rejoin)
+	if rejoin.InitialTransport != protocol.ActiveP2PDirect {
+		t.Fatalf("expected immediate p2p_direct on re-join while Game LAN active, got %+v", rejoin)
+	}
+	// Drain re-join's transport.switch to p2p_direct before asserting lan-off switches back to sfu.
+	_ = waitForWSEvent(t, aliceWS, "transport.switch")
+
+	// Stopping Game LAN switches Alice back to SFU.
+	writeWS(aliceWS, map[string]any{
+		"id":   "lan-off",
+		"type": "game_lan.status",
+		"payload": map[string]any{
+			"active": false,
+		},
+	})
+	swLanOff := waitForWSEvent(t, aliceWS, "transport.switch")
+	if !strings.Contains(string(swLanOff.Payload), `"targetTransport":"sfu"`) {
+		t.Fatalf("expected transport.switch to sfu after Game LAN stopped, got %s", swLanOff.Payload)
 	}
 }

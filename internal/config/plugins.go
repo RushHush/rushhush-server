@@ -13,7 +13,7 @@ import (
 
 // DefaultPluginRegistryURL is the built-in official plugin registry index
 // (rushhush-docs specs/plugin-v2-server-desktop.md §5.1).
-const DefaultPluginRegistryURL = "https://rushhush.github.io/rushhush-plugins/index.json"
+const DefaultPluginRegistryURL = "https://rushhush.github.io/plugins/index.json"
 
 const (
 	maxPluginRegistryURLLen = 2048

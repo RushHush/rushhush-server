@@ -141,7 +141,7 @@ func (m *Manager) IssueGameLanTicket(channelID, userID string, cfg protocol.Game
 		KeyRevision:    st.revision,
 		BootstrapPeers: append([]string{}, m.bootstrapPeers...),
 		VirtualIPv4:    ip + "/24",
-		AudioPort:      0,
+		AudioPort:      19100,
 		RelayOnly:      relayOnly,
 		PrivateMode:    true,
 		KCPProxy:       cfg.KCPProxy,

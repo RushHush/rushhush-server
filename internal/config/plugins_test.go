@@ -18,7 +18,7 @@ const testKeyID = "sha256:b8fb78af3ff9f41a5e9cf6c4ade3f2ea4bb5ec7e1d8df3cd59571c
 
 func TestDefaultPluginsConfig(t *testing.T) {
 	p := Default().Plugins
-	if p.RegistryURL != DefaultPluginRegistryURL || DefaultPluginRegistryURL != "https://rushhush.github.io/rushhush-plugins/index.json" {
+	if p.RegistryURL != DefaultPluginRegistryURL || DefaultPluginRegistryURL != "https://rushhush.github.io/plugins/index.json" {
 		t.Fatalf("unexpected default registry url %q", p.RegistryURL)
 	}
 	if p.TrustedPublicKeys == nil || len(p.TrustedPublicKeys) != 0 {

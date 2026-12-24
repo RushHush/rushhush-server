@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +40,13 @@ type TransportDecision struct {
 
 type TransportEvaluator func(channelID, requesterID, preferredMode string) []TransportDecision
 
+type GameLanSession struct {
+	ChannelID   string `json:"channelId"`
+	NetworkName string `json:"networkName"`
+	VirtualIPv4 string `json:"virtualIpv4"`
+	AudioPort   int    `json:"audioPort"`
+}
+
 type Hub struct {
 	store              *store.Store
 	auth               *auth.Manager
@@ -49,6 +57,7 @@ type Hub struct {
 	clients            map[*client]struct{}
 	userClients        map[string]map[*client]struct{}
 	voiceRooms         map[string]map[string]protocol.VoiceMemberState
+	gameLanSessions    map[string]GameLanSession
 	// mediaStreams: channelID -> userID -> streamKind -> published screen stream.
 	mediaStreams map[string]map[string]map[protocol.StreamKind]protocol.MediaStreamState
 	seq          atomic.Uint64
@@ -73,9 +82,10 @@ func NewHub(st *store.Store, am *auth.Manager, infoFn func() protocol.ServerInfo
 		auth:         am,
 		serverInfo:   infoFn,
 		clients:      make(map[*client]struct{}),
-		userClients:  make(map[string]map[*client]struct{}),
-		voiceRooms:   make(map[string]map[string]protocol.VoiceMemberState),
-		mediaStreams: make(map[string]map[string]map[protocol.StreamKind]protocol.MediaStreamState),
+		userClients:     make(map[string]map[*client]struct{}),
+		voiceRooms:      make(map[string]map[string]protocol.VoiceMemberState),
+		gameLanSessions: make(map[string]GameLanSession),
+		mediaStreams:    make(map[string]map[string]map[protocol.StreamKind]protocol.MediaStreamState),
 	}
 }
 
@@ -189,13 +199,16 @@ func (h *Hub) unregister(c *client) {
 	}
 	_, stillOnline := h.userClients[c.user.ID]
 	var leftChannels []string
+	var eval TransportEvaluator
 	if !stillOnline {
+		delete(h.gameLanSessions, c.user.ID)
 		for chID, room := range h.voiceRooms {
 			if _, ok := room[c.user.ID]; ok {
 				delete(room, c.user.ID)
 				leftChannels = append(leftChannels, chID)
 			}
 		}
+		eval = h.transportEvaluator
 	}
 	h.mu.Unlock()
 
@@ -214,6 +227,9 @@ func (h *Hub) unregister(c *client) {
 				"userId":    c.user.ID,
 				"reason":    "disconnect",
 			})
+			if eval != nil && h.RoomCount(chID) > 0 {
+				h.ApplyTransportDecisions(chID, eval(chID, "", ""))
+			}
 		}
 	}
 }
@@ -342,6 +358,60 @@ func (h *Hub) handleMessage(c *client, raw []byte) {
 			return
 		}
 		h.mu.Unlock()
+	case "game_lan.status":
+		var p struct {
+			Active      bool   `json:"active"`
+			ChannelID   string `json:"channelId"`
+			NetworkName string `json:"networkName"`
+			VirtualIPv4 string `json:"virtualIpv4"`
+			AudioPort   int    `json:"audioPort"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return
+		}
+		bareIP := strings.TrimSpace(p.VirtualIPv4)
+		if idx := strings.IndexByte(bareIP, '/'); idx >= 0 {
+			bareIP = bareIP[:idx]
+		}
+		port := p.AudioPort
+		if p.Active && port <= 0 {
+			port = 19100
+		}
+		type affectedRoom struct {
+			channelID string
+			state     protocol.VoiceMemberState
+		}
+		var affected []affectedRoom
+		h.mu.Lock()
+		var sess GameLanSession
+		active := p.Active && p.ChannelID != ""
+		if active {
+			sess = GameLanSession{
+				ChannelID:   p.ChannelID,
+				NetworkName: p.NetworkName,
+				VirtualIPv4: bareIP,
+				AudioPort:   port,
+			}
+			h.gameLanSessions[c.user.ID] = sess
+		} else {
+			delete(h.gameLanSessions, c.user.ID)
+		}
+		for chID, room := range h.voiceRooms {
+			if st, ok := room[c.user.ID]; ok {
+				applyGameLanToMember(&st, chID, sess, active)
+				room[c.user.ID] = st
+				affected = append(affected, affectedRoom{channelID: chID, state: st})
+			}
+		}
+		eval := h.transportEvaluator
+		h.mu.Unlock()
+
+		for _, item := range affected {
+			h.Broadcast("voice.state_updated", sanitizeVoiceMember(item.state))
+			if eval != nil {
+				h.ApplyTransportDecisions(item.channelID, eval(item.channelID, c.user.ID, ""))
+			}
+		}
 	case "voice.transport_status":
 		var p struct {
 			ChannelID       string                   `json:"channelId"`
@@ -479,7 +549,7 @@ func (h *Hub) sendSnapshot(c *client) {
 	for chID, room := range h.voiceRooms {
 		list := make([]protocol.VoiceMemberState, 0, len(room))
 		for _, st := range room {
-			list = append(list, st)
+			list = append(list, sanitizeVoiceMember(st))
 		}
 		states[chID] = list
 	}
@@ -494,6 +564,30 @@ func (h *Hub) sendSnapshot(c *client) {
 	})
 }
 
+func applyGameLanToMember(st *protocol.VoiceMemberState, channelID string, sess GameLanSession, ok bool) {
+	if ok && sess.ChannelID != "" {
+		st.GameLanChannelID = sess.ChannelID
+		if sess.ChannelID == channelID {
+			st.GameLanActive = true
+			st.VirtualIPv4 = sess.VirtualIPv4
+			st.AudioPort = sess.AudioPort
+			return
+		}
+	} else {
+		st.GameLanChannelID = ""
+	}
+	st.GameLanActive = false
+	st.VirtualIPv4 = ""
+	st.AudioPort = 0
+}
+
+func (h *Hub) GetGameLanSession(userID string) (GameLanSession, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	sess, ok := h.gameLanSessions[userID]
+	return sess, ok
+}
+
 func (h *Hub) JoinVoice(channelID string, st protocol.VoiceMemberState) {
 	h.mu.Lock()
 	// Remove from any previous voice channel for single-voice-session clarity.
@@ -506,10 +600,16 @@ func (h *Hub) JoinVoice(channelID string, st protocol.VoiceMemberState) {
 			}
 		}
 	}
+	if sess, ok := h.gameLanSessions[st.UserID]; ok {
+		applyGameLanToMember(&st, channelID, sess, true)
+	} else {
+		applyGameLanToMember(&st, channelID, GameLanSession{}, false)
+	}
 	if h.voiceRooms[channelID] == nil {
 		h.voiceRooms[channelID] = make(map[string]protocol.VoiceMemberState)
 	}
 	h.voiceRooms[channelID][st.UserID] = st
+	eval := h.transportEvaluator
 	h.mu.Unlock()
 
 	for _, ch := range prev {
@@ -522,6 +622,9 @@ func (h *Hub) JoinVoice(channelID string, st protocol.VoiceMemberState) {
 			"userId":    st.UserID,
 			"reason":    "switched",
 		})
+		if eval != nil && h.RoomCount(ch) > 0 {
+			h.ApplyTransportDecisions(ch, eval(ch, "", ""))
+		}
 	}
 	publicSt := sanitizeVoiceMember(st)
 	h.Broadcast("voice.member_joined", map[string]any{
@@ -562,10 +665,16 @@ func (h *Hub) MoveVoice(fromChannelID, toChannelID, userID string, update func(p
 	if update != nil {
 		st = update(st)
 	}
+	if sess, hasLan := h.gameLanSessions[userID]; hasLan {
+		applyGameLanToMember(&st, toChannelID, sess, true)
+	} else {
+		applyGameLanToMember(&st, toChannelID, GameLanSession{}, false)
+	}
 	if h.voiceRooms[toChannelID] == nil {
 		h.voiceRooms[toChannelID] = make(map[string]protocol.VoiceMemberState)
 	}
 	h.voiceRooms[toChannelID][userID] = st
+	eval := h.transportEvaluator
 	h.mu.Unlock()
 
 	if h.sfu != nil {
@@ -582,6 +691,14 @@ func (h *Hub) MoveVoice(fromChannelID, toChannelID, userID string, update func(p
 		"member":    sanitizeVoiceMember(st),
 	})
 	h.sendMediaStateIfAny(userID, toChannelID)
+	if eval != nil {
+		if h.RoomCount(fromChannelID) > 0 {
+			h.ApplyTransportDecisions(fromChannelID, eval(fromChannelID, "", ""))
+		}
+		if h.RoomCount(toChannelID) > 0 {
+			h.ApplyTransportDecisions(toChannelID, eval(toChannelID, "", ""))
+		}
+	}
 	return st, true
 }
 
@@ -638,6 +755,7 @@ func (h *Hub) LeaveVoice(channelID, userID, reason string) bool {
 	if ok {
 		delete(room, userID)
 	}
+	eval := h.transportEvaluator
 	h.mu.Unlock()
 	if ok {
 		if h.sfu != nil {
@@ -649,6 +767,9 @@ func (h *Hub) LeaveVoice(channelID, userID, reason string) bool {
 			"userId":    userID,
 			"reason":    reason,
 		})
+		if eval != nil && h.RoomCount(channelID) > 0 {
+			h.ApplyTransportDecisions(channelID, eval(channelID, "", ""))
+		}
 	}
 	return ok
 }

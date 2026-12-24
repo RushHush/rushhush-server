@@ -748,26 +748,6 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 
 	rtcCreds := s.rtcCredentials(chID)
 
-	initial := protocol.ActiveSFU
-	reason := "default_sfu"
-	var ticket *protocol.MeshTicket
-	if req.Capabilities.SupportsP2P && s.cfg.EasyTier.Enabled && ch.TransportMode != protocol.TransportServer {
-		t, tErr := s.mesh.IssueVoiceTicket(chID, u.ID, req.PrivacyRelayOnly)
-		if tErr == nil {
-			ticket = &t
-			if req.PrivacyRelayOnly {
-				initial = protocol.ActiveP2PRelayed
-				reason = "privacy_relay_only"
-			} else if s.hub.RoomCount(chID)+1 <= ch.P2PMaxPeers && !roomHasWeb(s.hub.RoomMembers(chID)) {
-				initial = protocol.ActiveP2PDirect
-				reason = "easytier_p2p"
-			} else {
-				initial = protocol.ActiveSFU
-				reason = "fallback_sfu"
-			}
-		}
-	}
-
 	chTier, _ := protocol.NormalizeAudioProfile(ch.AudioProfile)
 	member := protocol.VoiceMemberState{
 		UserID:           u.ID,
@@ -775,28 +755,31 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 		Platform:         req.Capabilities.Platform,
 		SupportsP2P:      req.Capabilities.SupportsP2P,
 		PrivacyRelay:     req.PrivacyRelayOnly,
-		ActiveTransport:  initial,
+		ActiveTransport:  protocol.ActiveSFU,
 		AudioTier:        chTier,
 		AudioBitrateKbps: protocol.AudioProfileBitrateKbps(chTier),
 		Capabilities:     memberCaps,
 	}
-	if ticket != nil {
-		member.VirtualIPv4 = ticket.VirtualIPv4
-		member.AudioPort = ticket.AudioPort
+	if sess, ok := s.hub.GetGameLanSession(u.ID); ok {
+		member.GameLanChannelID = sess.ChannelID
+		if sess.ChannelID == chID && !req.PrivacyRelayOnly {
+			member.GameLanActive = true
+			member.VirtualIPv4 = sess.VirtualIPv4
+			member.AudioPort = sess.AudioPort
+		}
 	}
 	s.hub.JoinVoice(chID, member)
 
-	// If a web user or privacy-mode user enters a P2P auto room, ask existing peers to switch to SFU seamlessly.
-	if ch.TransportMode == protocol.TransportAuto && (initial == protocol.ActiveSFU) {
-		for _, m := range s.hub.RoomMembers(chID) {
-			if m.UserID != u.ID && m.ActiveTransport != protocol.ActiveSFU {
-				s.hub.SendToUser(m.UserID, "transport.switch", map[string]any{
-					"channelId":       chID,
-					"targetTransport": protocol.ActiveSFU,
-					"reason":          "web_or_limit_fallback",
-					"rtc":             rtcCreds,
-				})
-			}
+	decisions := s.evaluateTransport(chID, "", "")
+	s.hub.ApplyTransportDecisions(chID, decisions)
+
+	initial := protocol.ActiveSFU
+	reason := "game_lan_not_ready"
+	for _, d := range decisions {
+		if d.UserID == u.ID {
+			initial = d.TargetTransport
+			reason = d.Reason
+			break
 		}
 	}
 
@@ -805,7 +788,6 @@ func (s *Server) handleJoinChannel(w http.ResponseWriter, r *http.Request) {
 		InitialTransport: initial,
 		Reason:           reason,
 		RTC:              rtcCreds,
-		MeshTicket:       ticket,
 	})
 }
 
@@ -1191,6 +1173,18 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func allMembersInChannelGameLan(members []protocol.VoiceMemberState, channelID string) bool {
+	if len(members) == 0 {
+		return false
+	}
+	for _, m := range members {
+		if !m.SupportsP2P || !m.GameLanActive || m.GameLanChannelID != channelID || m.PrivacyRelay {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) evaluateTransport(channelID, requesterID, preferredMode string) []ws.TransportDecision {
 	ch, err := s.store.GetChannel(channelID)
 	if err != nil {
@@ -1203,9 +1197,10 @@ func (s *Server) evaluateTransport(channelID, requesterID, preferredMode string)
 	rtcCreds := s.rtcCredentials(channelID)
 	mode := strings.ToLower(strings.TrimSpace(preferredMode))
 
+	allInLan := allMembersInChannelGameLan(members, channelID)
 	forceSFU := ch.TransportMode == protocol.TransportServer ||
 		!s.cfg.EasyTier.Enabled ||
-		roomHasWeb(members) ||
+		!allInLan ||
 		(ch.P2PMaxPeers > 0 && len(members) > ch.P2PMaxPeers) ||
 		mode == "server" || mode == "sfu"
 
@@ -1214,7 +1209,6 @@ func (s *Server) evaluateTransport(channelID, requesterID, preferredMode string)
 		isReq := m.UserID == requesterID
 		var target protocol.ActiveTransport
 		var reason string
-		var ticket *protocol.MeshTicket
 		var rtcPtr *protocol.RtcCredentials
 
 		if forceSFU || !m.SupportsP2P {
@@ -1223,25 +1217,16 @@ func (s *Server) evaluateTransport(channelID, requesterID, preferredMode string)
 				reason = "user_requested_sfu"
 			} else if ch.TransportMode == protocol.TransportServer {
 				reason = "channel_server_mode"
-			} else if roomHasWeb(members) || !m.SupportsP2P {
-				reason = "web_or_limit_fallback"
+			} else if !allInLan {
+				reason = "game_lan_not_ready"
 			} else {
 				reason = "p2p_limit_fallback"
 			}
 			rtcCopy := rtcCreds
 			rtcPtr = &rtcCopy
-		} else if m.PrivacyRelay || (isReq && mode == "p2p_relayed") {
-			target = protocol.ActiveP2PRelayed
-			reason = "privacy_relay_only"
-			if t, tErr := s.mesh.IssueVoiceTicket(channelID, m.UserID, true); tErr == nil {
-				ticket = &t
-			}
 		} else {
 			target = protocol.ActiveP2PDirect
-			reason = "easytier_p2p"
-			if t, tErr := s.mesh.IssueVoiceTicket(channelID, m.UserID, false); tErr == nil {
-				ticket = &t
-			}
+			reason = "game_lan_p2p"
 		}
 
 		decisions = append(decisions, ws.TransportDecision{
@@ -1249,7 +1234,6 @@ func (s *Server) evaluateTransport(channelID, requesterID, preferredMode string)
 			TargetTransport: target,
 			Reason:          reason,
 			RTC:             rtcPtr,
-			MeshTicket:      ticket,
 			ForceSend:       isReq,
 		})
 	}

@@ -267,6 +267,8 @@ type VoiceMemberState struct {
 	AudioBitrateKbps int             `json:"audioBitrateKbps,omitempty"`
 	VirtualIPv4      string          `json:"virtualIpv4,omitempty"`
 	AudioPort        int             `json:"audioPort,omitempty"`
+	GameLanActive    bool            `json:"gameLanActive,omitempty"`
+	GameLanChannelID string          `json:"gameLanChannelId,omitempty"`
 	Capabilities     []string        `json:"capabilities,omitempty"`
 }
 

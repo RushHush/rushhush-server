@@ -74,8 +74,12 @@ func main() {
 		if err := runBackup("config.yaml", os.Args[2:]); err != nil {
 			log.Fatalf("backup failed: %v", err)
 		}
+	case "plugins":
+		if err := runPluginsCLI("config.yaml", os.Args[2:]); err != nil {
+			log.Fatalf("plugins command failed: %v", err)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s (usage: rushhush-server [serve|doctor|backup|update|admin|service|version])\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command: %s (usage: rushhush-server [serve|doctor|backup|update|plugins|admin|service|version])\n", cmd)
 		os.Exit(1)
 	}
 }

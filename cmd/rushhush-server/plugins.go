@@ -70,7 +70,7 @@ func initWasmPluginHost(ctx context.Context, cfg config.Config, srv *api.Server)
 		return nil, fmt.Errorf("load installed plugins: %w", err)
 	}
 
-	srv.SetMessageHook(func(msg protocol.Message) {
+	srv.AddMessageHook(func(msg protocol.Message) {
 		host.OnMessageCreated(pluginhost.MessageEvent{
 			ChannelID:  msg.ChannelID,
 			MessageID:  msg.ID,

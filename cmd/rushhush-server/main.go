@@ -167,6 +167,14 @@ func runServe(cfgPath string) error {
 		}()
 	}
 
+	musicBot, err := initMusicBot(ctx, cfg, srv, sfuEngine)
+	if err != nil {
+		return fmt.Errorf("init music bot: %w", err)
+	}
+	if musicBot != nil {
+		defer func() { _ = musicBot.Close() }()
+	}
+
 	go func() { _ = sup.Run(ctx) }()
 	go srv.StartStorageCleanup(ctx)
 

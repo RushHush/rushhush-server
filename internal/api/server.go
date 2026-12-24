@@ -47,9 +47,11 @@ type Server struct {
 	uploadLimiter *rateLimiter
 	storage       *blobstore.Registry
 	storageSecret string
-	// messageHook and channelHook observe created messages and channel lifecycle
-	// changes for the optional wasm plugin host; nil when disabled.
+	// messageHook / messageHooks and channelHook observe created messages and
+	// channel lifecycle changes for optional plugin runtimes; empty when disabled.
+	hookMu              sync.RWMutex
 	messageHook         func(protocol.Message)
+	messageHooks        []func(protocol.Message)
 	channelHook         func(action, channelID string, data map[string]any)
 	pluginRegistryMu    sync.RWMutex
 	pluginRegistryIndex *RoomPluginRegistryIndex
@@ -889,9 +891,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.Broadcast("message.created", map[string]any{"message": msg})
-	if s.messageHook != nil {
-		s.messageHook(msg)
-	}
+	s.dispatchMessageHooks(msg)
 	writeJSON(w, http.StatusCreated, msg)
 }
 

@@ -8,10 +8,43 @@ import (
 	"github.com/rushhush/rushhush-server/internal/protocol"
 )
 
-// SetMessageHook registers an optional, non-blocking observer for newly created
-// user messages (used by the optional wasm plugin host). Passing nil disables it.
+// SetMessageHook registers the legacy single-slot observer for newly created
+// user messages. Passing nil clears only this slot without removing subscribers
+// registered via AddMessageHook.
 func (s *Server) SetMessageHook(fn func(protocol.Message)) {
+	s.hookMu.Lock()
 	s.messageHook = fn
+	s.hookMu.Unlock()
+}
+
+// AddMessageHook appends a non-blocking observer for newly created user messages.
+// Multiple subscribers (e.g. wasm plugins and sidecar bots) can coexist without
+// overwriting one another. Passing nil is a no-op.
+func (s *Server) AddMessageHook(fn func(protocol.Message)) {
+	if fn == nil {
+		return
+	}
+	s.hookMu.Lock()
+	s.messageHooks = append(s.messageHooks, fn)
+	s.hookMu.Unlock()
+}
+
+func (s *Server) dispatchMessageHooks(msg protocol.Message) {
+	s.hookMu.RLock()
+	legacy := s.messageHook
+	var extra []func(protocol.Message)
+	if len(s.messageHooks) > 0 {
+		extra = make([]func(protocol.Message), len(s.messageHooks))
+		copy(extra, s.messageHooks)
+	}
+	s.hookMu.RUnlock()
+
+	if legacy != nil {
+		legacy(msg)
+	}
+	for _, fn := range extra {
+		fn(msg)
+	}
 }
 
 // SetChannelHook registers an optional, non-blocking observer for channel lifecycle
